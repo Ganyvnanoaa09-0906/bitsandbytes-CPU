@@ -82,6 +82,24 @@ def set_ce_scale(v):
 NO_TICK = os.environ.get('AR_NOTICK', '0') == '1'
 NO_VERIFY = os.environ.get('AR_NOVERIFY', '0') == '1'
 
+# ---- 分块（flash 式）注意力开关 ----
+# AR_FLASH=1 走 gt1030/attn_flash.py 的分块实现（S 不落盘、softmax 融进 GEMM、
+# dP 不落盘、dV/dK 用自写分块）；AR_FLASH=0 保持原来的 8 个子 kernel 路径。
+# 实测（B=2,T=1024）：一层注意力 41.9 ms → 29.0 ms；整步 1.348 s → ~1.22 s。
+FLASH = os.environ.get('AR_FLASH', '0') == '1'
+_FA_CACHE = {}
+
+
+def flash_kernels(dev):
+    """按需编译（只编译一次），并打印实际用的线程块配置。"""
+    import gt1030.attn_flash as FA
+    if 'x' not in _FA_CACHE:
+        fa = FA.FlashAttn(dev, os.environ.get('AR_FLASH_CFG', '4x8'))
+        print('[flash] %s  local=%s' % (fa.cfgdesc(), fa.local_bytes), flush=True)
+        _FA_CACHE['x'] = fa
+    return _FA_CACHE['x']
+
+
 KSRC = r"""
 __kernel void qk_norm_fwd(__global const half* x, __global const float* w,
                           __global half* y, int rows, int D) {
@@ -1168,6 +1186,11 @@ class Block(object):
         b['sc2'] = d.buf(M * 4)
         b['ss_q'] = d.buf(BH * T * 4)
         b['sc_q'] = d.buf(BH * T * 4)
+        if FLASH:
+            # rinv = 1/lrow（每行一个 float）；mk = 每个键块当时用的行 max，
+            # 反向靠它把 exp(s−m_kb) 还原成 exp(s−m_final)（见 attn_flash.py 注释）
+            b['rinv'] = d.buf(BH * T * 4)
+            b['mk'] = d.buf(BH * T * (T // 64) * 4)
         self.b = b
         self.din = b['din_a']      # 反向时上一层的 dout 会搬进来
 
@@ -1199,12 +1222,17 @@ class Block(object):
         K['qk_norm_fwd_v'](d.q, (BH * T * 8,), (8,), b['Kraw'], self.kw, b['Kn'],
                            np.int32(BH * T), np.int32(HD))
         # S = Qn·Knᵀ：自写 k=64 batched（比 CLBlast strided-batched 快 1.78×，独占口径）
-        K['sgemm_nt64'](d.q, ((T + 127) // 128 * 16, (T + 63) // 64 * 16, BH), (16, 16, 1),
-                        b['Qn'], b['Kn'], b['S'], np.int32(T), np.float32(1.0))
-        K['softmax_causal_v'](d.q, (T * 64, BH), (64, 1), b['S'], b['P'],
-                              np.int32(T), np.float32(scale))
-        K['sgemm_nn_bt'](d.q, ((T + 127) // 128 * 16, 16, BH), (16, 16, 1),
-                         b['P'], b['Vb'], b['O'], np.int32(T), np.float32(1.0))
+        if FLASH:
+            # 分块：S 只在片上、softmax 融进去、O 累加完再除；只把 P̃ 和 rinv/mk 写出去
+            flash_kernels(d).fwd(d.q, b['Qn'], b['Kn'], b['Vb'], b['O'], b['P'],
+                                 b['rinv'], b['mk'], T, BH, np.float32(scale))
+        else:
+            K['sgemm_nt64'](d.q, ((T + 127) // 128 * 16, (T + 63) // 64 * 16, BH), (16, 16, 1),
+                            b['Qn'], b['Kn'], b['S'], np.int32(T), np.float32(1.0))
+            K['softmax_causal_v'](d.q, (T * 64, BH), (64, 1), b['S'], b['P'],
+                                  np.int32(T), np.float32(scale))
+            K['sgemm_nn_bt'](d.q, ((T + 127) // 128 * 16, 16, BH), (16, 16, 1),
+                             b['P'], b['Vb'], b['O'], np.int32(T), np.float32(1.0))
         K['merge_o_v'](d.q, (BH * T * HD // 8,), (128,), b['O'], b['o_tok'],
                        np.int32(T), np.int32(HD), np.int32(NH), np.int32(B))
         L.hgemm_nn(b['o_tok'], self.W['Wo'].w, b['attn'], M, MD, MD)
@@ -1255,16 +1283,26 @@ class Block(object):
         L.hgemm_nt(b['dattn'], self.W['Wo'].w, b['dO_tok'], M, MD, MD)
         K['split_dout_v'](d.q, (BH * T * HD // 8,), (128,), b['dO_tok'], b['dO'],
                           np.int32(T), np.int32(HD), np.int32(NH), np.int32(B))
-        K['sgemm_nt64'](d.q, ((T + 127) // 128 * 16, (T + 63) // 64 * 16, BH), (16, 16, 1),
-                        b['dO'], b['Vb'], b['dP'], np.int32(T), np.float32(1.0))
-        K['softmax_bwd_causal_v'](d.q, (T * 128, BH), (128, 1), b['P'], b['dP'], b['dS'],
-                                  np.int32(T), np.float32(scale))
-        A.hgemm_batched(b['P'], b['dO'], b['dV'], T, HD, T, A.YES, A.NO,
-                        T, HD, HD, T * T, T * HD, T * HD)
-        K['sgemm_nn_bt'](d.q, ((T + 127) // 128 * 16, 16, BH), (16, 16, 1),
-                         b['dS'], b['Kn'], b['dQ'], np.int32(T), np.float32(1.0))
-        A.hgemm_batched(b['dS'], b['Qn'], b['dK'], T, HD, T, A.YES, A.NO,
-                        T, HD, HD, T * T, T * HD, T * HD)
+        if FLASH:
+            # 反向也分块：dP 不落盘（delta=dO·O 在核内算），dS 落盘供 dK 用，
+            # dV/dK 换成自写的「AᵀB、输出 64×64、k=T」分块 kernel（旧路 CLBlast 只有 139 GFLOPS）
+            fa = flash_kernels(d)
+            fa.dpds_dq(d.q, b['dO'], b['Vb'], b['Kn'], b['P'], b['O'], b['rinv'],
+                       b['mk'], b['dS'], b['dQ'], T, BH, np.float32(scale))
+            fa.dkdv(d.q, b['P'], b['dO'], b['rinv'], b['mk'], b['dV'], T, BH, 1, np.float32(1.0))
+            fa.dkdv(d.q, b['dS'], b['Qn'], None, None, b['dK'], T, BH, 0,
+                    np.float32(1.0 / 1024.0))
+        else:
+            K['sgemm_nt64'](d.q, ((T + 127) // 128 * 16, (T + 63) // 64 * 16, BH), (16, 16, 1),
+                            b['dO'], b['Vb'], b['dP'], np.int32(T), np.float32(1.0))
+            K['softmax_bwd_causal_v'](d.q, (T * 128, BH), (128, 1), b['P'], b['dP'], b['dS'],
+                                      np.int32(T), np.float32(scale))
+            A.hgemm_batched(b['P'], b['dO'], b['dV'], T, HD, T, A.YES, A.NO,
+                            T, HD, HD, T * T, T * HD, T * HD)
+            K['sgemm_nn_bt'](d.q, ((T + 127) // 128 * 16, 16, BH), (16, 16, 1),
+                             b['dS'], b['Kn'], b['dQ'], np.int32(T), np.float32(1.0))
+            A.hgemm_batched(b['dS'], b['Qn'], b['dK'], T, HD, T, A.YES, A.NO,
+                            T, HD, HD, T * T, T * HD, T * HD)
         K['qk_norm_dx_v'](d.q, (BH * T * 8,), (8,), b['Qraw'], self.qw, b['dQ'], b['dQraw'],
                           np.int32(BH * T), np.int32(HD))
         K['qk_norm_dx_v'](d.q, (BH * T * 8,), (8,), b['Kraw'], self.kw, b['dK'], b['dKraw'],
