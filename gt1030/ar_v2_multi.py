@@ -1201,7 +1201,7 @@ class Block(object):
         # S = Qn·Knᵀ：自写 k=64 batched（比 CLBlast strided-batched 快 1.78×，独占口径）
         K['sgemm_nt64'](d.q, ((T + 127) // 128 * 16, (T + 63) // 64 * 16, BH), (16, 16, 1),
                         b['Qn'], b['Kn'], b['S'], np.int32(T), np.float32(1.0))
-        K['softmax_causal_v'](d.q, (T * 256, BH), (256, 1), b['S'], b['P'],
+        K['softmax_causal_v'](d.q, (T * 64, BH), (64, 1), b['S'], b['P'],
                               np.int32(T), np.float32(scale))
         K['sgemm_nn_bt'](d.q, ((T + 127) // 128 * 16, 16, BH), (16, 16, 1),
                          b['P'], b['Vb'], b['O'], np.int32(T), np.float32(1.0))
@@ -1257,7 +1257,7 @@ class Block(object):
                           np.int32(T), np.int32(HD), np.int32(NH), np.int32(B))
         K['sgemm_nt64'](d.q, ((T + 127) // 128 * 16, (T + 63) // 64 * 16, BH), (16, 16, 1),
                         b['dO'], b['Vb'], b['dP'], np.int32(T), np.float32(1.0))
-        K['softmax_bwd_causal_v'](d.q, (T * 256, BH), (256, 1), b['P'], b['dP'], b['dS'],
+        K['softmax_bwd_causal_v'](d.q, (T * 128, BH), (128, 1), b['P'], b['dP'], b['dS'],
                                   np.int32(T), np.float32(scale))
         A.hgemm_batched(b['P'], b['dO'], b['dV'], T, HD, T, A.YES, A.NO,
                         T, HD, HD, T * T, T * HD, T * HD)
