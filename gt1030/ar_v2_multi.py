@@ -1000,6 +1000,31 @@ class Dev(object):
         self.q.finish()
         return float((g * g).sum())
 
+    def sumsq_f32_many(self, items):
+        """多个 fp32 缓冲的平方和，一次性回传（原来每个都单独 finish，60 次同步 ≈ 25 ms）。
+
+        items: [(buf, n), ...]。先把它们 device→device 拼到一块临时缓冲，再单次读回。
+        """
+        items = list(items)
+        if not items:
+            return []
+        total = sum(n for _, n in items)
+        pack = getattr(self, "_sq_pack", None)
+        if pack is None or pack.size < total * 4:
+            self._sq_pack = pack = self.buf(total * 4)
+        off = 0
+        for buf, n in items:
+            cl.enqueue_copy(self.q, pack, buf, dst_offset=off * 4, byte_count=n * 4)
+            off += n
+        out = np.empty(total, np.float32)
+        cl.enqueue_copy(self.q, out, pack, is_blocking=True)   # 唯一一次同步
+        res, off = [], 0
+        for _, n in items:
+            seg = out[off:off + n]
+            res.append(float((seg * seg).sum()))
+            off += n
+        return res
+
     def rms_dw(self, x, dh, ss, out, rows, d, nch=32):
         """并行版 RMSNorm w 梯度：只回传 nch*d 个部分和再求和"""
         self.K['rms_dw_part'](self.q, (d, nch), None, x, dh, ss, self._dwpart,
@@ -1300,8 +1325,9 @@ class Block(object):
         items = self.grad_items()
         vals = d.sumsq_many(items)
         tot = float(sum(vals))
-        for k, buf in self.dw.items():
-            tot += d.sumsq_f32(buf, len(self.host[k]))
+        # 小向量梯度：打包成一次回传（原来每个一条 blocking copy + finish）
+        small = [(buf, len(self.host[k])) for k, buf in self.dw.items()]
+        tot += float(sum(d.sumsq_f32_many(small)))
         return tot
 
     def opt_step(self, lr, t, b1=0.9, b2=0.999, eps=1e-8, wd=0.01, clip=1.0):
@@ -1490,9 +1516,12 @@ class Model(object):
             items.extend(blk.grad_items())
         items.append((self.head.W.grad, self.head.W.n))
         tot = float(sum(d.sumsq_many(items)))
-        for blk in self.blocks:                     # 小向量（float32，量很小）
+        # 小向量（float32，量很小）：打包成一次回传，原来每个都单独阻塞拷贝 + finish
+        small = []
+        for blk in self.blocks:
             for k, buf in blk.dw.items():
-                tot += d.sumsq_f32(buf, len(blk.host[k]))
+                small.append((buf, len(blk.host[k])))
+        tot += float(sum(d.sumsq_f32_many(small)))
         # embedding（host）
         for gg in (self.dtok, self.drow, self.dcol):
             tot += float((gg.astype(np.float32) ** 2).sum())
@@ -1526,7 +1555,7 @@ class Model(object):
             for k, buf in blk.dw.items():
                 d.K['scale_float'](d.q, (blk.host[k].size,), None, buf, np.float32(f),
                                    np.int32(blk.host[k].size))
-            d.finish()
+            # 不在这里 finish：原实现每层同步一次（10 次空等），改为整轮一次
         d = self.head.dev
         d.activate()
         p = self.head.W
