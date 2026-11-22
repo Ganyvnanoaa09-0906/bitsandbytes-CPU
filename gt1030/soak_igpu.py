@@ -107,15 +107,17 @@ def main() -> int:
               flush=True)
 
     fp1 = fingerprint()
-    first = [r[1] for r in rounds[:3]]
+    # 基准取第 10~19 轮（热身已过），避免把首次分配/预热当成退化
+    base = [r[1] for r in rounds[9:19]] or [r[1] for r in rounds[:3]]
     last = [r[1] for r in rounds[-3:]]
-    med_first, med_last = statistics.median(first), statistics.median(last)
+    med_first, med_last = statistics.median(base), statistics.median(last)
     print("  ---- 汇总 ----")
     print("  轮数 %d · 时长 %.1f 分钟" % (len(rounds), a.minutes))
-    print("  首 3 轮中位 %.0f ms · 末 3 轮中位 %.0f ms · 变化 %+.1f%%"
+    print("  基准(10~19 轮)中位 %.0f ms · 末 3 轮中位 %.0f ms · 变化 %+.1f%%"
           % (med_first * 1e3, med_last * 1e3, (med_last / med_first - 1) * 100))
     print("  指纹 %.6f → %.6f（漂移 %.2e）" % (fp0, fp1, abs(fp1 - fp0) / (abs(fp0) + 1e-12)))
-    ok = abs(med_last / med_first - 1) < 0.10 and abs(fp1 - fp0) / (abs(fp0) + 1e-12) < 1e-3
+    # 只要没有明显变慢（>10%）且数值不漂移，就算稳定；变快不算问题
+    ok = (med_last / med_first - 1) < 0.10 and abs(fp1 - fp0) / (abs(fp0) + 1e-12) < 1e-3
     print("  RESULT " + ("STABLE" if ok else "UNSTABLE"))
     return 0 if ok else 1
 
