@@ -172,6 +172,8 @@ def _acc_add(dev, dst, src, n):
     tmp = _buf(dev, n)
     _G._kernels(dev)["add_h"](dev.q, (int(n),), None, dst, src, tmp, np.int64(n))
     cl.enqueue_copy(dev.q, dst, tmp, byte_count=int(n) * 2)
+    dev.q.finish()          # ★ 归还前必须同步
+    dev.release(tmp)
 
 
 def attn_chunked(dev, q_buf, k_buf, v_buf, o_buf, B, Tq, Tk, C, bq=512):
@@ -199,6 +201,12 @@ def attn_chunked(dev, q_buf, k_buf, v_buf, o_buf, B, Tq, Tk, C, bq=512):
             cl.enqueue_copy(dev.q, o_buf, tmpq,
                             dst_offset=(obase + done * C) * 2, byte_count=rows * C * 2)
             done += rows
+        dev.release(tmpk)
+        dev.release(tmpv)
+    dev.q.finish()          # ★ 归还前必须同步：内核/CLBlast 可能仍在读这些块
+    dev.release(sb)
+    dev.release(pb)
+    dev.release(tmpq)
     return o_buf
 
 
@@ -236,8 +244,9 @@ def attn_chunked_backward(dev, q_buf, k_buf, v_buf, o_tok, do_tok, dx_nchw,
             for dst, src in ((tq_q, q_buf), (tq_do, do_tok), (tq_o, o_tok)):
                 cl.enqueue_copy(dev.q, dst, src, src_offset=off, byte_count=nb_)
             GEMM.hgemm_nt(tq_q, tmpk, sb, rows, Tk, C)          # S
-            CK(dev)["softmax_rect"](dev.q, (rows,), None, sb, pb,
-                                    np.int32(rows), np.int32(Tk), np.float32(scale))
+            _ls = _softmax_local(dev)
+            CK(dev)["softmax_rect_fast"](dev.q, (rows * _ls,), (_ls,), sb, pb,
+                                         np.int32(rows), np.int32(Tk), np.float32(scale))
             GEMM.hgemm_nt(tq_do, tmpv, dp, rows, Tk, C)         # dP = dO·Vᵀ
             CK(dev)["chunk_rowsum"](dev.q, (rows,), None, dp, pb, rs,
                                     np.int32(rows), np.int32(Tk))
@@ -256,9 +265,16 @@ def attn_chunked_backward(dev, q_buf, k_buf, v_buf, o_tok, do_tok, dx_nchw,
                         dst_offset=kbase * 2, byte_count=Tk * C * 2)
         cl.enqueue_copy(dev.q, dv_tok, dv_acc,
                         dst_offset=kbase * 2, byte_count=Tk * C * 2)
+        dev.release(tmpk)
+        dev.release(tmpv)
 
     CVK(dev)["nhwc2nchw"](dev.q, (B * Tq * C,), None, dq_tok, dx_nchw,
                           np.int32(B), np.int32(C), np.int32(H), np.int32(W))
+    dev.q.finish()          # ★ 归还前必须同步
+    # 归还本函数的临时缓冲；dk_tok / dv_tok 是返回值，必须保留
+    for _b in (sb, pb, dp, ds, rs, tq_q, tq_do, tq_o, dqc, dkc, dvc,
+               dk_acc, dv_acc, dq_tok, dxt, dtmp):
+        dev.release(_b)
     return dict(dx=dx_nchw, dk=dk_tok, dv=dv_tok)
 
 
@@ -292,6 +308,9 @@ def attn_chunked_heads(dev, q_buf, k_buf, v_buf, o_buf, B, Tq, Tk, C, heads, bq=
         attn_chunked(dev, qs, ks, vs, os_, B, Tq, Tk, dh, bq=min(bq, Tq))
         cl.enqueue_copy(dev.q, oh, os_, dst_offset=h * rq * dh * 2, byte_count=rq * dh * 2)
     CK(dev)["head_merge"](dev.q, (rq * C,), None, oh, o_buf, np.int32(rq), np.int32(C), np.int32(heads))
+    dev.q.finish()          # ★ 归还前必须同步
+    for _b in (qh, kh, vh, oh, qs, ks, vs, os_):
+        dev.release(_b)
     return o_buf
 
 
