@@ -34,6 +34,29 @@ import pyopencl as cl
 
 import gt1030.attention_gpu as A
 
+# ---- 可选分段计时（AR_PROF=1）。开启时每段边界会 finish()，会略微改变绝对耗时，
+#      但能给出各段占比，用于定位"非矩阵乘"那部分开销。默认关闭，零影响。----
+import time as _time
+PROF = {}
+PROF_ON = os.environ.get('AR_PROF', '0') == '1'
+
+
+def _prof_start(d):
+    if not PROF_ON:
+        return 0.0
+    d.q.finish()
+    return _time.perf_counter()
+
+
+def _prof_mark(d, name, t0):
+    if not PROF_ON:
+        return 0.0
+    d.q.finish()
+    t = _time.perf_counter()
+    PROF[name] = PROF.get(name, 0.0) + (t - t0)
+    return t
+
+
 BATCH = int(os.environ.get('AR_B', '2'))
 SEQ = int(os.environ.get('AR_T', '1024'))
 A.B, A.T = BATCH, SEQ
@@ -1138,6 +1161,7 @@ class Block(object):
         """只跑 kernel：输入已在 b['xin']，输出留在 b['xout']（不传输、不同步）"""
         d, K, b = self.dev, self.dev.K, self.b
         d.activate()
+        _t0 = _prof_start(d)
         K['rms_fwd_fused'](d.q, (M * 64,), (64,), b['xin'], self.ln1, b['h1'], b['ss'],
                            np.int32(M), np.int32(MD))
         L.hgemm_nn(b['h1'], self.W['Wqkv'].w, b['qkv'], M, WROW, MD)
@@ -1161,6 +1185,7 @@ class Block(object):
         L.hgemm_nn(b['o_tok'], self.W['Wo'].w, b['attn'], M, MD, MD)
         K['scale_add_v'](d.q, (M * MD // 8,), (128,), b['xin'], self.ls1, b['attn'], b['x1'],
                          np.int32(M), np.int32(MD))
+        _t0 = _prof_mark(d, "attn_fwd", _t0)
         K['rms_fwd_fused'](d.q, (M * 64,), (64,), b['x1'], self.ln2, b['h2'], b['ss'],
                            np.int32(M), np.int32(MD))
         L.hgemm_nn(b['h2'], self.W['W12'].w, b['a2'], M, 2 * FF, MD)
@@ -1169,6 +1194,7 @@ class Block(object):
         L.hgemm_nn(b['g'], self.W['W3'].w, b['y'], M, MD, FF)
         K['scale_add_v'](d.q, (M * MD // 8,), (128,), b['x1'], self.ls2, b['y'], b['xout'],
                          np.int32(M), np.int32(MD))
+        _prof_mark(d, "mlp_fwd", _t0)
 
     # ---------------------------------------------------------------- 反向
     def backward(self, dout_host):
@@ -1185,6 +1211,7 @@ class Block(object):
         """只跑 kernel：上游梯度已在 b['din_a']，结果留在 b['dx']"""
         d, K, b = self.dev, self.dev.K, self.b
         d.activate()
+        _t0 = _prof_start(d)
         din = b['din_a']
         K['scale_v'](d.q, (M * MD // 8,), (128,), din, self.ls2, b['dy'],
                      np.int32(M), np.int32(MD))
@@ -1196,6 +1223,7 @@ class Block(object):
         L.hgemm_nt(b['da2'], self.W['W12'].w, b['dh2'], M, MD, 2 * FF)
         K['rms_bwd_fused'](d.q, (M * 64,), (64,), b['x1'], b['dh2'], self.ln2, b['dx1mlp'],
                            b['ss2'], b['sc2'], np.int32(M), np.int32(MD))
+        _t0 = _prof_mark(d, "mlp_bwd", _t0)
         K['scale_v'](d.q, (M * MD // 8,), (128,), din, self.ls1, b['dattn'],
                      np.int32(M), np.int32(MD))
         L.hgemm_tn(b['o_tok'], b['dattn'], self.W['Wo'].grad, MD, MD, M)
@@ -1245,6 +1273,7 @@ class Block(object):
         K['rms_bwd_stats'](d.q, (BH * T,), (64,), b['Kraw'], b['dK'], self.kw,
                            b['ss_q'], b['sc_q'], np.int32(BH * T), np.int32(HD))
         d.rms_dw(b['Kraw'], b['dK'], b['ss_q'], self.dw['kw'], BH * T, HD)
+        _prof_mark(d, "attn_bwd", _t0)
 
     def _small_buf(self, k):
         return {'ln1': self.ln1, 'ln2': self.ln2, 'qw': self.qw, 'kw': self.kw,
