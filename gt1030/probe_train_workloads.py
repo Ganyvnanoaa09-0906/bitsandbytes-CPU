@@ -73,38 +73,38 @@ dev.q.finish()
 dt = timeit(lambda: cv.backward(dy, x, w))
 print("  conv bwd  同上              : %6.2f ms · %5.0f GFLOPS"
       % (dt * 1e3, 2 * conv_flops / dt / 1e9))
-# ---- 3) 稠密 MLP：2048 token × (512→2736→1368→512) ----
+# ---- 3) 稠密 MLP：2048 token × (512→2736→512)，两个大 GEMM ----
 M, K1, K2 = 2048, 512, 2736
-h = dev.buf(M * K1 * 2)
-W1 = dev.buf(K2 * K1 * 2)
-a2 = dev.buf(M * K2 * 2)
-W2 = dev.buf(512 * 1368 * 2)
-out = dev.buf(M * 512 * 2)
-g = dev.buf(M * 1368 * 2)
-dout = dev.buf(M * 512 * 2)
-dW2 = dev.buf(512 * 1368 * 2)
-dW1 = dev.buf(512 * 2736 * 2)
-dh = dev.buf(M * 1368 * 2)
-dh1 = dev.buf(M * 512 * 2)
+h = dev.buf(M * K1 * 2)          # (M,512) 输入
+W1 = dev.buf(K2 * K1 * 2)        # (2736,512)
+a2 = dev.buf(M * K2 * 2)         # (M,2736) 中间
+W2 = dev.buf(K1 * K2 * 2)        # (512,2736)
+out = dev.buf(M * K1 * 2)        # (M,512) 输出
+dout = dev.buf(M * K1 * 2)       # (M,512) 上游梯度
+dW2 = dev.buf(K2 * K1 * 2)       # (2736,512)
+dh = dev.buf(M * K2 * 2)         # (M,2736)
+dW1 = dev.buf(K1 * K2 * 2)       # (512,2736)
 
 
 def mlp_fwd():
-    GEMM.hgemm_nt(h, W1, a2, M, K2, K1)          # 512→2736
-    GEMM.hgemm_nt(a2, W2, out, M, 512, 1368)     # 1368→512（拿 a2 前 1368 列近似）
+    GEMM.hgemm_nt(h, W1, a2, M, K2, K1)        # a2 = h·W1ᵀ      (M,2736)
+    GEMM.hgemm_nt(a2, W2, out, M, K1, K2)      # out = a2·W2ᵀ    (M,512)
 
 
-fwd_flops = 2 * M * K2 * K1 + 2 * M * 512 * 1368
+fwd_flops = 2 * M * K2 * K1 * 2
 dt = timeit(mlp_fwd)
-print("  MLP fwd   (2 个 GEMM)      : %6.2f ms · %5.0f GFLOPS" % (dt * 1e3, fwd_flops / dt / 1e9))
+print("  MLP fwd   (2 个 GEMM)      : %6.2f ms · %5.0f GFLOPS · %.0f%% 峰值"
+      % (dt * 1e3, fwd_flops / dt / 1e9, 100 * (fwd_flops / dt / 1e9) / (PEAK * 1000)))
 
 
 def mlp_bwd():
-    GEMM.hgemm_tn(a2, dout, dW2, 1368, 512, M)    # dW2 (1368,512)
-    GEMM.hgemm_nt(dout, W2, dh, M, 1368, 512)     # dh (M,1368)
-    GEMM.hgemm_tn(h, dh, dW1, K1, K2, M)          # dW1 (512,2736)
+    GEMM.hgemm_tn(a2, dout, dW2, K2, K1, M)    # dW2 = a2ᵀ·dout   (2736,512)
+    GEMM.hgemm_nt(dout, W2, dh, M, K2, K1)     # dh  = dout·W2ᵀ   (M,2736)
+    GEMM.hgemm_tn(h, dh, dW1, K1, K2, M)       # dW1 = hᵀ·dh      (512,2736)
 
 
 bwd_flops = 3 * 2 * M * K2 * K1
 dt = timeit(mlp_bwd)
-print("  MLP bwd   (3 个 GEMM)      : %6.2f ms · %5.0f GFLOPS" % (dt * 1e3, bwd_flops / dt / 1e9))
-print("  —— 对比：AR 训练步实测 274 GFLOPS（含注意力与 norm，占峰值 12%）")
+print("  MLP bwd   (3 个 GEMM)      : %6.2f ms · %5.0f GFLOPS · %.0f%% 峰值"
+      % (dt * 1e3, bwd_flops / dt / 1e9, 100 * (bwd_flops / dt / 1e9) / (PEAK * 1000)))
+print("  —— 对比：AR 训练步实测 274 GFLOPS（占峰值 12%，其中注意力吃 52%）")

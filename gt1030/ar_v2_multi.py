@@ -86,7 +86,7 @@ NO_VERIFY = os.environ.get('AR_NOVERIFY', '0') == '1'
 # AR_FLASH=1 走 gt1030/attn_flash.py 的分块实现（S 不落盘、softmax 融进 GEMM、
 # dP 不落盘、dV/dK 用自写分块）；AR_FLASH=0 保持原来的 8 个子 kernel 路径。
 # 实测（B=2,T=1024）：一层注意力 41.9 ms → 29.0 ms；整步 1.348 s → ~1.22 s。
-FLASH = os.environ.get('AR_FLASH', '0') == '1'
+FLASH = os.environ.get('AR_FLASH', '1') == '1'
 _FA_CACHE = {}
 
 
