@@ -135,7 +135,7 @@ class Transformer2DF32(object):
         out = d.buf(rows_q * dh * heads * 4)
         k['f32_merge_heads'](d.q, _grid(N * heads * T * dh), None, O, out,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
-        self._attn_states.append(dict(P=P, O=O, q=q, k=k_, v=v, Tk=Tk))
+        self._attn_states.append(dict(P=P, O=O, qh=qh, kh=kh, vh=vh, Tk=Tk))
         return out
 
     # ---------- 前向 ----------
@@ -265,7 +265,7 @@ class Transformer2DF32(object):
         heads, dh, T = self.heads, self.dh, self.T
         st = self._attn_states.pop()
         P, Tk = st['P'], st['Tk']
-        q, kk, v = st['q'], st['k'], st['v']
+        qh_s, kh_s, vh_s = st['qh'], st['kh'], st['vh']
         dOh = d.buf(N * heads * T * dh * 4)
         k['f32_split_heads'](d.q, _grid(N * heads * T * dh), None, dO, dOh,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
@@ -278,9 +278,9 @@ class Transformer2DF32(object):
         dqb, dkb, dvb = d.buf(T * dh * 4), d.buf(Tk * dh * 4), d.buf(Tk * dh * 4)
         for b in range(N * heads):
             cl.enqueue_copy(d.q, dob, dOh, src_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, qb, q, src_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, kb, kk, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
-            cl.enqueue_copy(d.q, vb, v, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
+            cl.enqueue_copy(d.q, qb, qh_s, src_offset=b * T * dh * 4, byte_count=T * dh * 4)
+            cl.enqueue_copy(d.q, kb, kh_s, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
+            cl.enqueue_copy(d.q, vb, vh_s, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
             cl.enqueue_copy(d.q, pb, P, src_offset=b * T * Tk * 4, byte_count=T * Tk * 4)
             self.env.gemm_nt(dob, vb, dpb, T, Tk, dh)             # dP
             self.env.gemm_tn(pb, dob, dvb, Tk, dh, T)             # dV = Pᵀ dO

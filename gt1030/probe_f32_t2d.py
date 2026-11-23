@@ -60,11 +60,13 @@ G = blk.grads
 
 
 def wrel(key, tp, shape):
-    # 我们存的是 (cin,cout)，torch 是 (cout,cin)
-    cout, cin = shape[0], int(np.prod(shape)) // shape[0]
-    g = env.down(G[key], (blk.grad_n[key],)).reshape(cin, cout).T
     r = tp.grad.detach().numpy().reshape(shape)
-    return float(np.linalg.norm(g - r) / (np.linalg.norm(r) + 1e-12))
+    g = env.down(G[key], (blk.grad_n[key],))
+    if len(shape) > 1:
+        # 我们存的是 (cin,cout)，torch 是 (cout,cin)
+        cout, cin = shape[0], int(np.prod(shape)) // shape[0]
+        g = g.reshape(cin, cout).T
+    return float(np.linalg.norm(g.reshape(shape) - r) / (np.linalg.norm(r) + 1e-12))
 
 
 print("  proj_in %.2e · attn1.q %.2e · attn2.k %.2e · ff0 %.2e · ln1.w %.2e"
