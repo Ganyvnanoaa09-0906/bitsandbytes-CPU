@@ -209,6 +209,13 @@ class DevCtx(object):
         self.q.finish()
         return b
 
+    def up_into(self, buf, arr):
+        """把 host 数组写进已有 buffer（用于初始化裸 buf，比如 GN 的 gamma/beta）。"""
+        a = np.ascontiguousarray(arr)
+        cl.enqueue_copy(self.q, buf, a)
+        self.q.finish()
+        return buf
+
     def down(self, buf, shape, dtype=np.float16):
         out = np.empty(shape, dtype=dtype)
         cl.enqueue_copy(self.q, out, buf, is_blocking=True)
