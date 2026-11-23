@@ -286,14 +286,15 @@ class Transformer2DF32(object):
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
         dP = d.tmp(B * T * Tk * 4)
         dVh = d.tmp(B * Tk * dh * 4)
-        dS = d.tmp(B * T * Tk * 4)
+        # ★ dS 就地写回 dP：softmax 反向只需 p 与 dp，省一整块 T×T（T=4096 时 537 MB）
+        dS = dP
         dQh = d.tmp(B * T * dh * 4)
         dKh = d.tmp(B * Tk * dh * 4)
         self.env.gemm_batched('no', 'yes', dOh, vh_s, dP, T, Tk, dh, B)   # dP = dO·vᵀ
         self.env.gemm_batched('yes', 'no', P, dOh, dVh, Tk, dh, T, B)     # dV = Pᵀ·dO
         # scale 直接烘进 softmax 反向，省掉每头两次 scale
-        k['f32_softmax_bwd_s'](d.q, (B * T * 256,), (256,), P, dP, dS,
-                               np.int32(B * T), np.int32(Tk), np.float32(self.scale))
+        k['f32_softmax_bwd_inplace'](d.q, (B * T * 256,), (256,), P, dP,
+                                     np.int32(B * T), np.int32(Tk), np.float32(self.scale))
         self.env.gemm_batched('no', 'no', dS, kh_s, dQh, T, dh, Tk, B)    # dQ = dS·k
         self.env.gemm_batched('yes', 'no', dS, qh_s, dKh, Tk, dh, T, B)   # dK = dSᵀ·q
         dq_tok = d.buf(N * T * dh * heads * 4)

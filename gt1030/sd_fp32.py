@@ -416,6 +416,26 @@ __kernel void f32_softmax_bwd_s(__global const float* p, __global const float* d
         ds[(long)r * cols + i] = scale * pv * (dp[(long)r * cols + i] - s);
     }
 }
+// softmax 反向的**就地**版：把 ds 写回 dp 的缓冲，省一块 T×T（T=4096 时那是 537 MB）
+__kernel void f32_softmax_bwd_inplace(__global const float* p, __global float* dp,
+                                      int rows, int cols, float scale) {
+    int r = get_group_id(0);
+    int lid = get_local_id(0), lsz = get_local_size(0);
+    __local float b1[256];
+    float acc = 0.f;
+    for (int i = lid; i < cols; i += lsz) acc += (float)dp[(long)r * cols + i] * p[(long)r * cols + i];
+    b1[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = lsz >> 1; off > 0; off >>= 1) {
+        if (lid < off) b1[lid] += b1[lid + off];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float s = b1[0];
+    for (int i = lid; i < cols; i += lsz) {
+        float pv = p[(long)r * cols + i];
+        dp[(long)r * cols + i] = scale * pv * ((float)dp[(long)r * cols + i] - s);
+    }
+}
 // ---- head 切分 ----
 __kernel void f32_split_heads(__global const float* x, __global float* y,
                               int N, int T, int heads, int dh) {
@@ -506,7 +526,7 @@ class F32(object):
             'f32_colsum_rows', 'f32_colsum_axis2', 'f32_silu', 'f32_silu_bwd',
             'f32_gn_stats', 'f32_gn_apply', 'f32_gn_bwd', 'f32_gn_bwd_loc', 'f32_ln_stats', 'f32_ln_apply',
             'f32_ln_bwd', 'f32_geglu', 'f32_geglu_bwd', 'f32_softmax', 'f32_softmax_bwd',
-            'f32_softmax_bwd_s', 'f32_split_heads', 'f32_merge_heads', 'f32_cat2', 'f32_split2', 'f32_upsample2',
+            'f32_softmax_bwd_s', 'f32_softmax_bwd_inplace', 'f32_split_heads', 'f32_merge_heads', 'f32_cat2', 'f32_split2', 'f32_upsample2',
             'f32_downsample2', 'f32_timestep']}
         # Sgemm 的 ctypes 签名（alpha 第 6、beta 第 13）
         ha = list(A.bl.CLBlastHgemm.argtypes)
