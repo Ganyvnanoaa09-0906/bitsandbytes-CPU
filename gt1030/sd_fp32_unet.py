@@ -130,6 +130,34 @@ class SDUNetF32(object):
         a1 = h1 / (1.0 + np.exp(-h1))
         return (a1 @ self.te_w2.T + self.te_b2).astype(np.float32)
 
+    def param_list(self):
+        """[(name, buf, n)]，名字与 backward 里的 grads 键一致。"""
+        out = [('conv_in.w', self.w_in, self.Cin * 9 * self.C0),
+               ('conv_in.b', self.b_in, self.Cin),
+               ('conv_out.w', self.w_out, self.C0 * 9 * self.Cout),
+               ('conv_out.b', self.b_out, self.Cout),
+               ('gn_out.w', self.gn_out.gamma, self.C0),
+               ('gn_out.b', self.gn_out.beta, self.C0)]
+        for i, blk in enumerate(self.down):
+            for kk, (buf, n) in blk['rb'].param_map().items():
+                out.append(('down%d.%s' % (i, kk), buf, n))
+            for kk, (buf, n) in blk['at'].param_map().items():
+                out.append(('down%d.attn.%s' % (i, kk), buf, n))
+            if blk['dn'] is not None:
+                out.append(('ds%d.w' % i, blk['dn'][0], blk['rb'].C * 9 * blk['rb'].C))
+                out.append(('ds%d.b' % i, blk['dn'][1], blk['rb'].C))
+        for j, blk in enumerate(self.up_blocks):
+            for kk in (0, 1):
+                for nm, (buf, n) in blk['resnets'][kk].param_map().items():
+                    out.append(('up%d_%d.%s' % (j, kk, nm), buf, n))
+                for nm, (buf, n) in blk['attns'][kk].param_map().items():
+                    out.append(('up%d_%d.attn.%s' % (j, kk, nm), buf, n))
+            if blk['up'] is not None:
+                c = blk['resnets'][-1].C
+                out.append(('ups%d.w' % j, blk['up'][0], c * 9 * c))
+                out.append(('ups%d.b' % j, blk['up'][1], c))
+        return out
+
     # ---------- 前向 ----------
     def forward(self, x, ctx_tok, t_np):
         env, d = self.env, self.env.dev
@@ -261,6 +289,11 @@ class SDUNetF32(object):
                 dh, dst = rb.backward(dh, self.saved['temb'])
                 temb_grad = dst if temb_grad is None else self._add(temb_grad, dst)
                 grads['up%d_%d.w1' % (j, kk)] = (rb.dw1T, rb.Cin * 9 * rb.C)
+                grads['up%d_%d.bt' % (j, kk)] = (rb.dbt, rb.C)
+                grads['up%d_%d.gn1.g' % (j, kk)] = (rb.gn1.dgamma, rb.Cin)
+                grads['up%d_%d.gn1.b' % (j, kk)] = (rb.gn1.dbeta, rb.Cin)
+                grads['up%d_%d.gn2.g' % (j, kk)] = (rb.gn2.dgamma, rb.C)
+                grads['up%d_%d.gn2.b' % (j, kk)] = (rb.gn2.dbeta, rb.C)
                 grads['up%d_%d.w2' % (j, kk)] = (rb.dw2T, rb.C * 9 * rb.C)
                 grads['up%d_%d.wt' % (j, kk)] = (rb.dwt, rb.C * self.temb_dim)
                 grads['up%d_%d.b1' % (j, kk)] = (rb.db1, rb.C)
@@ -310,6 +343,11 @@ class SDUNetF32(object):
             dh, dst = blk['rb'].backward(dh, S['temb'])
             temb_grad = dst if temb_grad is None else self._add(temb_grad, dst)
             grads['down%d.w1' % i] = (blk['rb'].dw1T, blk['rb'].Cin * 9 * blk['rb'].C)
+            grads['down%d.bt' % i] = (blk['rb'].dbt, blk['rb'].C)
+            grads['down%d.gn1.g' % i] = (blk['rb'].gn1.dgamma, blk['rb'].Cin)
+            grads['down%d.gn1.b' % i] = (blk['rb'].gn1.dbeta, blk['rb'].Cin)
+            grads['down%d.gn2.g' % i] = (blk['rb'].gn2.dgamma, blk['rb'].C)
+            grads['down%d.gn2.b' % i] = (blk['rb'].gn2.dbeta, blk['rb'].C)
             grads['down%d.w2' % i] = (blk['rb'].dw2T, blk['rb'].C * 9 * blk['rb'].C)
             grads['down%d.wt' % i] = (blk['rb'].dwt, blk['rb'].C * self.temb_dim)
             grads['down%d.b1' % i] = (blk['rb'].db1, blk['rb'].C)

@@ -48,6 +48,28 @@ class Transformer2DF32(object):
         self.wf2, self.bf2 = up(g(tb + 'ff.net.2.weight')), up(g(tb + 'ff.net.2.bias'))
         self.grads, self.grad_n = {}, {}
 
+    def param_map(self):
+        """返回 {名字: (权重缓冲, 元素数)}，名字与 gradient 的键一致。"""
+        C = self.C
+        m = {('p_in.w'): (self.wp_in, C * C), 'p_in.b': (self.bp_in, C),
+             'p_out.w': (self.wp_out, C * C), 'p_out.b': (self.bp_out, C),
+             'ff0.w': (self.wf0, 2 * self.inner * C), 'ff0.b': (self.bf0, 2 * self.inner),
+             'ff2.w': (self.wf2, C * self.inner), 'ff2.b': (self.bf2, C),
+             'gn.w': (self.gn.gamma, C), 'gn.b': (self.gn.beta, C)}
+        for i in (1, 2, 3):
+            w, b = self.ln[i - 1]
+            m['ln%d.w' % i] = (w, C)
+            m['ln%d.b' % i] = (b, C)
+        for tag, d in (('a1', self.a1), ('a2', self.a2)):
+            cin_v = self.ck if tag == 'a2' else C
+            for kk in ('q', 'k', 'v'):
+                cin = cin_v if kk in ('k', 'v') else C
+                m['%s.%s.w' % (tag, kk)] = (d[kk], C * cin)
+                m['%s.%s.b' % (tag, kk)] = (None, 0)     # to_q/k/v 无 bias
+            m['%s.o.w' % tag] = (d['o'], C * C)
+            m['%s.o.b' % tag] = (d['bo'], C)
+        return {k: v for k, v in m.items() if v[0] is not None}
+
     # ---------- 基础 ----------
     def _lin(self, x, w, b, rows, cin, cout):
         d = self.env.dev

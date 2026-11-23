@@ -37,6 +37,18 @@ class ResBlockF32(object):
                 w.transpose(1, 2, 3, 0).reshape(self.Cin, self.C)))
             self.bsc = env.up(g('conv_shortcut.bias'))
 
+    def param_map(self):
+        C, Cin = self.C, self.Cin
+        m = {'w1': (self.w1T, Cin * 9 * C), 'b1': (self.b1, C),
+             'w2': (self.w2T, C * 9 * C), 'b2': (self.b2, C),
+             'wt': (self.wt, C * self.temb_dim), 'bt': (self.bt, C),
+             'gn1.g': (self.gn1.gamma, Cin), 'gn1.b': (self.gn1.beta, Cin),
+             'gn2.g': (self.gn2.gamma, C), 'gn2.b': (self.gn2.beta, C)}
+        if self.wsc is not None:
+            m['wsc'] = (self.wsc, C * Cin)
+            m['bsc'] = (self.bsc, C)
+        return m
+
     # ---------- 工具 ----------
     def _tok2nchw(self, tok, c):
         d, k = self.env.dev, self.env.k
@@ -106,11 +118,11 @@ class ResBlockF32(object):
         dtp = d.buf(N * C * 4)
         k['f32_colsum_axis2'](d.q, (N * C,), None, dh1_gn2, dtp, np.int32(N), np.int32(C),
                               np.int32(H * W))
-        dtp_np = d.down(dtp, (N, C))
-        st_np = d.down(S['st'], (N, self.temb_dim))
+        dtp_np = d.down(dtp, (N, C), np.float32)
+        st_np = d.down(S['st'], (N, self.temb_dim), np.float32)
         self.dwt = env.up((dtp_np.T @ st_np).astype(np.float32))
         self.dbt = env.up(dtp_np.sum(axis=0).astype(np.float32))
-        wt_np = d.down(self.wt, (C, self.temb_dim))
+        wt_np = d.down(self.wt, (C, self.temb_dim), np.float32)
         dst = env.up((dtp_np @ wt_np).astype(np.float32))
         # conv1 反向
         dc1_tok = self._nchw2tok(dh1_gn2, C)
@@ -130,7 +142,7 @@ class ResBlockF32(object):
             dxsc_tok = d.buf(N * H * W * self.Cin * 4)
             env.gemm_nn(dres_tok, self.wsc, dxsc_tok, N * H * W, self.Cin, C)
             dxsc = self._tok2nchw(dxsc_tok, self.Cin)
-            self.dbsc = env.up(d.down(dres_tok, (N * H * W, C)).sum(axis=0).astype(np.float32))
+            self.dbsc = env.up(d.down(dres_tok, (N * H * W, C), np.float32).sum(axis=0))
             dx = d.buf(n_in * 4)
             k['f32_add'](d.q, _grid(n_in), None, dgn1, dxsc, dx, np.int32(n_in))
         return dx, dst
