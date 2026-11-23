@@ -29,7 +29,8 @@ OUT = sys.argv[4] if len(sys.argv) > 4 else r"D:\work\bench_f32_n6h16.json"
 Tk = 77
 
 sd = load_tensors(r"D:\models\models\bk-sdm-tiny\unet\diffusion_pytorch_model.fp16.safetensors")
-dev = C.DevCtx(arena_mb=3600, name="bench").activate()
+ARENA = int(sys.argv[6]) if len(sys.argv) > 6 else 3600
+dev = C.DevCtx(arena_mb=ARENA, name="bench").activate()
 env = F32(dev)
 t0 = time.time()
 net = SDUNetF32(env, sd, N, H, H)
