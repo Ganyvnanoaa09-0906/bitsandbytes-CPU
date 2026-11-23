@@ -311,6 +311,8 @@ class SDUNetF32(object):
                 grads['up%d_%d.b2' % (j, kk)] = (rb.db2, rb.C)
                 if rb.wsc is not None:
                     grads['up%d_%d.wsc' % (j, kk)] = (rb.dsc, rb.C * rb.Cin)
+                    # 审计 bug 1：shortcut 的 bias 梯度一直漏登记 ⇒ Adam 跳过它，权重永不更新
+                    grads['up%d_%d.bsc' % (j, kk)] = (rb.dbsc, rb.C)
                 ridx = self._pop_index[(j, kk)]
                 skip_c = S['res_meta'][ridx][0]
                 cur_c = rb.Cin - skip_c
@@ -365,6 +367,8 @@ class SDUNetF32(object):
             grads['down%d.b2' % i] = (blk['rb'].db2, blk['rb'].C)
             if blk['rb'].wsc is not None:
                 grads['down%d.wsc' % i] = (blk['rb'].dsc, blk['rb'].C * blk['rb'].Cin)
+                # 审计 bug 1：同上，shortcut bias 的梯度漏登记
+                grads['down%d.bsc' % i] = (blk['rb'].dbsc, blk['rb'].C)
         if 0 in dskip:
             dh = self._add(dh, dskip.pop(0))
         # 5) conv_in
