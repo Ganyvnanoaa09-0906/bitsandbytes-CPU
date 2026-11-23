@@ -62,8 +62,8 @@ def im2col_t(dev, x, cols, N, C, H, W, KK, OH, OW, K=3, stride=1, pad=1):
     return cols
 
 
-def forward_t(dev, x, wT, N, C, H, W, Co, K=3, stride=1, pad=1):
-    """x: device half (N,C,H,W)；wT: device half (C*K*K, Co) 已转置。返回 y=(M,Co) 的 device buffer。"""
+def forward_t(dev, x, wT, N, C, H, W, Co, K=3, stride=1, pad=1, keep_cols=True):
+    """x: device half (N,C,H,W)；wT: device half (C*K*K, Co) 已转置。"""
     from gt1030.ar_v2_multi import L as GEMM
     OH = (H + 2 * pad - K) // stride + 1
     OW = (W + 2 * pad - K) // stride + 1
@@ -73,5 +73,77 @@ def forward_t(dev, x, wT, N, C, H, W, Co, K=3, stride=1, pad=1):
     y = dev.buf(M * Co * 2)
     im2col_t(dev, x, cols, N, C, H, W, KK, OH, OW, K, stride, pad)
     GEMM.hgemm_tn(cols, wT, y, M, Co, KK)
-    dev.release(cols)
-    return y
+    if not keep_cols:
+        dev.release(cols)
+        cols = None
+    return y, cols, (M, KK, OH, OW)
+
+
+SRC_BWD = r"""
+// 小矩阵转置：dst[c*KK + k] = src[k*Co + c]（(KK,Co) → (Co,KK)）
+__kernel void tr_half(__global const half* src, __global half* dst, int rows, int cols) {
+    int i = get_global_id(0);      // 行 (0..rows-1)
+    int j = get_global_id(1);      // 列 (0..cols-1)
+    if (i >= rows || j >= cols) return;
+    dst[j * rows + i] = src[i * cols + j];
+}
+// dx[n,c,ih,iw] = sum_{kh,kw} dcols[((c*KH+kh)*KW+kw)*M + m]，m=((n*OH+oh)*OW+ow)
+// 专用于 stride=1（我们的唯一用法）：省掉每个元素 9 次的整数取模/除法（实测很贵）。
+__kernel void col2im_t(__global const half* dcols, __global half* dx,
+                       int N, int C, int H, int W, int KH, int KW,
+                       int OH, int OW, int SH, int SW, int PH, int PW) {
+    long idx = get_global_id(0);
+    long total = (long)N * C * H * W;
+    if (idx >= total) return;
+    int iw = idx % W, t = idx / W;
+    int ih = t % H; t /= H;
+    int c = t % C, n = t / C;
+    int M = N * OH * OW;
+    float acc = 0.f;
+    __global const half* base = dcols + (long)(c * KH * KW) * M;
+    for (int kh = 0; kh < KH; ++kh) {
+        int oh = ih + PH - kh;
+        if (oh < 0 || oh >= OH) continue;
+        for (int kw = 0; kw < KW; ++kw) {
+            int ow = iw + PW - kw;
+            if (ow < 0 || ow >= OW) continue;
+            int m = (n * OH + oh) * OW + ow;
+            acc += (float)base[((long)(kh * KW + kw)) * M + m];
+        }
+    }
+    dx[idx] = (half)acc;
+}
+"""
+
+
+def _bwd_kernels(dev):
+    if getattr(dev, "_conv_t_bwd", None) is None:
+        import pyopencl as cl
+        prog = cl.Program(dev.ctx, SRC_BWD).build()
+        dev._conv_t_bwd = {'col2im_t': prog.col2im_t, 'tr_half': prog.tr_half}
+    return dev._conv_t_bwd
+
+
+def backward_t(dev, dy, dx, dw, wT, cols, shape, N, C, H, W, Co, K=3, stride=1, pad=1):
+    """dy: (M,Co) device；dx: (N,C,H,W) 预分配；dw: (Co, C*K*K) 预分配（覆盖写）。
+
+    需要 forward 时 keep_cols=True 的 cols(k-major, (KK,M))。
+    """
+    from gt1030.ar_v2_multi import L as GEMM
+    M, KK, OH, OW = shape
+    kb = _bwd_kernels(dev)
+    # ① dcolsT[k,m] = sum_co wT[k,co]·dy[m,co]  =>  C = A·Bᵀ, A=wT(KK,Co), B=dy(M,Co)
+    dcols = dev.buf(M * KK * 2)
+    GEMM.hgemm_nt(wT, dy, dcols, KK, M, Co)
+    # ② dwT[k,co] = sum_m colsT[k,m]·dy[m,co]   =>  C = A·B, A=colsT(KK,M), B=dy(M,Co)
+    #    结果先落 (KK,Co)，再转置成 (Co,KK)（权重梯度要与权重同布局）
+    dwt = dev.buf(KK * Co * 2)
+    GEMM.hgemm_nn(cols, dy, dwt, KK, Co, M)
+    kb['tr_half'](dev.q, (KK, Co), None, dwt, dw, np.int32(KK), np.int32(Co))
+    dev.release(dwt)
+    kb['col2im_t'](dev.q, (N * C * H * W,), None, dcols, dx,
+                   np.int32(N), np.int32(C), np.int32(H), np.int32(W),
+                   np.int32(K), np.int32(K), np.int32(OH), np.int32(OW),
+                   np.int32(stride), np.int32(stride), np.int32(pad), np.int32(pad))
+    dev.release(dcols)
+    return dx, dw
