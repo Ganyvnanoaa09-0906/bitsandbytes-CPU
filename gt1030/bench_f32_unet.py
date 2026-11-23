@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 import time
@@ -19,6 +20,7 @@ from gt1030.sd_blocks import load_tensors
 from gt1030.sd_fp32 import F32
 from gt1030.sd_fp32_unet import SDUNetF32
 from gt1030.sd_fp32_adam2 import AdamF32HalfMV
+from gt1030.sd_fp32_adam import AdamF32 as AdamF32Full
 
 STEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 300
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 6
@@ -31,7 +33,9 @@ dev = C.DevCtx(arena_mb=3600, name="bench").activate()
 env = F32(dev)
 t0 = time.time()
 net = SDUNetF32(env, sd, N, H, H)
-opt = AdamF32HalfMV(dev, net.param_list(), lr=3e-4)
+ADAM = sys.argv[5] if len(sys.argv) > 5 else 'half'
+opt = (AdamF32HalfMV(dev, net.param_list(), lr=3e-4) if ADAM == 'half'
+       else AdamF32Full(dev, net.param_list(), lr=3e-4))
 print("  配置 N=%d H=%d · 组装 %.1f s · %d 张量 · Adam 状态 %.0f MB"
       % (N, H, time.time() - t0, len(opt.params), opt.state_bytes() / 1e6), flush=True)
 
@@ -75,7 +79,7 @@ for it in range(STEPS + 1):
 fb, op = np.array(t_fb), np.array(t_opt)
 tot = fb + op
 res = {}
-res['config'] = dict(N=N, H=H, steps=STEPS, params_m=sum(n for _a, _b, n in opt.params) / 1e6,
+res['config'] = dict(N=N, H=H, steps=STEPS, params_m=sum(t[2] for t in opt.params) / 1e6,
                      adam_state_mb=opt.state_bytes() / 1e6,
                      peak_mb=dev._peak / 1e6, resident_mb=float(np.mean(resid)))
 res['loss'] = dict(first=losses[0], last=losses[-1],

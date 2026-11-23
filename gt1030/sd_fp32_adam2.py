@@ -26,9 +26,12 @@ __kernel void adam_f32w_halfmv(__global float* w, __global const float* g,
     if (i >= n) return;
     float gi = g[i];
     float mi = b1 * (float)m[i] + (1.f - b1) * gi;
-    float vi = b2 * (float)vh[i] * vscale + (1.f - b2) * gi * gi;
+    // ★ 存的是 sqrt(v) 而不是 v：v 的动态范围太大（1e-8 ~ 1e3），
+    //   直接缩放存 half 会在 v 变大时溢出成 inf → NaN（300 步基准就是在这里炸的，step≈70）
+    float sv = (float)vh[i];
+    float vi = b2 * sv * sv + (1.f - b2) * gi * gi;
     m[i] = (half)mi;
-    vh[i] = (half)(vi / vscale);
+    vh[i] = (half)sqrt(vi);
     float upd = lr * (mi / bc1) / (sqrt(vi / bc2) + eps);
     w[i] -= upd + lr * wd * w[i];
 }
