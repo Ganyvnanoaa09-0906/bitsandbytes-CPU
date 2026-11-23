@@ -606,7 +606,9 @@ class F32(object):
     def down(self, buf, shape):
         return self.dev.down(buf, shape, np.float32)
 
-    def conv_fwd(self, x, wT, b, N, Cin, H, W, Cout, K=3, stride=1, pad=1, keep_cols=True):
+    def conv_fwd(self, x, wT, b, N, Cin, H, W, Cout, K=3, stride=1, pad=1,
+                 keep_cols=True):
+        """keep_cols=False 时省掉 cols（反向再重算），显著降低峰值。"""
         d, k = self.dev, self.k
         OH = (H + 2 * pad - K) // stride + 1
         OW = (W + 2 * pad - K) // stride + 1
@@ -618,6 +620,10 @@ class F32(object):
                         np.int32(stride), np.int32(pad), np.int32(KK))
         y = d.buf(M * Cout * 4)
         self.gemm_tn(cols, wT, y, M, Cout, KK)
+        if not keep_cols:
+            d.q.finish()          # col2im/im2col 是异步的，先等 GEMM 读完
+            d.release(cols)
+            cols = None
         if b is not None:
             k['f32_add_row'](d.q, _grid(M * Cout), None, y, b, np.int32(M), np.int32(Cout))
         return y, cols, (M, KK, OH, OW)

@@ -15,9 +15,18 @@ from gt1030.sd_fp32 import F32, _grid
 
 
 def conv_bwd(env, dy, x, wT, cols, shape, N, Cin, H, W, Cout, K=3, stride=1, pad=1):
-    """返回 (dx, dwT, db)。dy 是 (M,Cout) 的 token 行主序。"""
+    """返回 (dx, dwT, db)。dy 是 (M,Cout) 的 token 行主序。
+
+    cols 为 None 时**就地重算 im2col**（x 已经保存给 dW 用了）：
+    这样前向不必全程保留 cols —— T=4096 时每块 47 MB，二十来块就是近 1 GB。
+    """
     d, k = env.dev, env.k
     M, KK, OH, OW = shape
+    if cols is None:
+        cols = d.buf(M * KK * 4)
+        k['f32_im2col'](d.q, (M * KK,), None, x, cols, np.int32(N), np.int32(Cin),
+                        np.int32(H), np.int32(W), np.int32(K), np.int32(OH), np.int32(OW),
+                        np.int32(stride), np.int32(pad), np.int32(KK))
     dwT = d.buf(KK * Cout * 4)
     env.gemm_nn(cols, dy, dwT, KK, Cout, M)                 # dW = cols·dy
     db = d.buf(Cout * 4)
