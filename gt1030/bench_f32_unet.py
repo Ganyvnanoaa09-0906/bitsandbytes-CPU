@@ -19,7 +19,7 @@ import gt1030.igpu_ctx as C
 from gt1030.sd_blocks import load_tensors
 from gt1030.sd_fp32 import F32
 from gt1030.sd_fp32_unet import SDUNetF32
-from gt1030.sd_fp32_adam2 import AdamF32HalfMV
+from gt1030.sd_fp32_adam2 import AdamF32HalfMV, AdamF32MfullVhalf
 from gt1030.sd_fp32_adam import AdamF32 as AdamF32Full
 
 STEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 300
@@ -34,8 +34,12 @@ env = F32(dev)
 t0 = time.time()
 net = SDUNetF32(env, sd, N, H, H)
 ADAM = sys.argv[5] if len(sys.argv) > 5 else 'half'
-opt = (AdamF32HalfMV(dev, net.param_list(), lr=3e-4) if ADAM == 'half'
-       else AdamF32Full(dev, net.param_list(), lr=3e-4))
+if ADAM == 'half':
+    opt = AdamF32HalfMV(dev, net.param_list(), lr=3e-4)
+elif ADAM == 'halfv':
+    opt = AdamF32MfullVhalf(dev, net.param_list(), lr=3e-4)
+else:
+    opt = AdamF32Full(dev, net.param_list(), lr=3e-4)
 print("  配置 N=%d H=%d · 组装 %.1f s · %d 张量 · Adam 状态 %.0f MB"
       % (N, H, time.time() - t0, len(opt.params), opt.state_bytes() / 1e6), flush=True)
 
