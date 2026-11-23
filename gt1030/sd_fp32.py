@@ -28,8 +28,11 @@ __kernel void f32_im2col(__global const float* x, __global float* cols,
     long idx = get_global_id(0);
     long total = (long)N * OH * OW * KK;
     if (idx >= total) return;
-    int k = (int)(idx % KK);
-    long m = idx / KK;
+    // ★ 让相邻 work-item 沿 m 走：写 cols[k*M+m] 连续（合并写），
+    //   读 x 也沿 ow 连续（卷积 stride=1 时同样合并）。早先是沿 k 走 ⇒ 写跨度 M、读也散。
+    long Mcnt = (long)N * OH * OW;
+    int k = (int)(idx / Mcnt);
+    long m = idx - (long)k * Mcnt;
     int w2 = (int)(m % OW); long t = m / OW;
     int h2 = (int)(t % OH), n = (int)(t / OH);
     // 通道来自 k（cc），样本来自 m；早先把 m 当成了 (n*C+c) 的展平，
