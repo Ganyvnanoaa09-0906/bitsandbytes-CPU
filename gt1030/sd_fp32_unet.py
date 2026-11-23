@@ -38,8 +38,9 @@ def _kmaj(w):
 
 
 class SDUNetF32(object):
-    def __init__(self, env, sd, N, H, W, groups=32, eps=1e-5):
+    def __init__(self, env, sd, N, H, W, groups=32, eps=1e-5, ckpt=False):
         self.env, self.N, self.H, self.W, self.G, self.eps = env, N, H, W, groups, eps
+        self.ckpt = ckpt
         g = lambda n: sd[n].astype(np.float32)                                # noqa: E731
         self.sd = sd
         wi, wo = g('conv_in.weight'), g('conv_out.weight')
@@ -83,6 +84,16 @@ class SDUNetF32(object):
         env.dev.up_into(self.gn_out.gamma, g('conv_norm_out.weight'))
         env.dev.up_into(self.gn_out.beta, g('conv_norm_out.bias'))
         self._gw = {}
+        if ckpt:
+            from gt1030.sd_fp32_ckpt import CkptBlock
+            for blk in self.down:
+                blk['rb'] = CkptBlock(blk['rb'])
+                blk['at'] = CkptBlock(blk['at'])
+            for blk in self.up_blocks:
+                for kk in range(len(blk['resnets'])):
+                    blk['resnets'][kk] = CkptBlock(blk['resnets'][kk])
+                    blk['attns'][kk] = CkptBlock(blk['attns'][kk])
+            self.gn_out_ckpt = True
 
     # ---------- 工具 ----------
     def _tok2nchw(self, tok, c, h, w):

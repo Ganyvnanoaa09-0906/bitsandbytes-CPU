@@ -25,10 +25,12 @@ STEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 40
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 2
 H = int(sys.argv[3]) if len(sys.argv) > 3 else 8
 W, Tk = H, 77
+CKPT = (len(sys.argv) > 4 and sys.argv[4] == 'ckpt')
 
 dev = C.DevCtx(arena_mb=3600, name="f32train").activate()
 env = F32(dev)
-net = SDUNetF32(env, sd, N, H, W)
+net = SDUNetF32(env, sd, N, H, W, ckpt=CKPT)
+if CKPT: print('  激活检查点：开')
 params = net.param_list()
 opt = AdamF32(dev, params, lr=3e-4)
 print("  参数张量 %d 个 · %.1f M 个参数 · Adam 状态 %.1f MB"
