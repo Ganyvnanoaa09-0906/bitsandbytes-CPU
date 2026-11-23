@@ -38,7 +38,6 @@ def conv_bias_nchw(dev, x_nchw, wT, bias, N, cin, cout, H, W, k, K=3, stride=1, 
     IC.K(dev)['nhwc2nchw'](dev.q, _grid(N * cout * OH * OW), None, y, out,
                            np.int32(N), np.int32(cout), np.int32(OH), np.int32(OW))
     dev.q.finish()          # ★ 先同步再归还：否则转置还在读，内存已被分发
-    dev.release(y)
     return out, cols, sh
 
 
@@ -123,12 +122,10 @@ class ResBlockT(object):
             IC.K(d)['nhwc2nchw'](d.q, _grid(N * C * H * W), None, res, y_nchw,
                                  np.int32(N), np.int32(C), np.int32(H), np.int32(W))
             d.q.finish()
-            d.release(res)
             res = y_nchw
         k['add_half'](d.q, _grid(N * C * H * W), None, res, c2, y, np.int32(N * C * H * W))
         self.saved = dict(x=x, h1=h1, a1=a1, c1=c1, st=st, hh=hh, h2=h2, a2=a2, c2=c2, res=res,
                           cols1=cols1, sh1=sh1, cols2=cols2, sh2=sh2)
-        d.release(tp)
         return y
 
     def backward(self, dy, temb):
@@ -143,16 +140,14 @@ class ResBlockT(object):
         CT.backward_t(d, dy_tok, da2, self.dw2, self.w2T, S['cols2'], S['sh2'], N, C, H, W, C)
         d.up_into(self.db2, d.down(dy_tok, (N * H * W, C)).astype(np.float32).sum(axis=0)
                   .astype(np.float16))
-        d.release(dy_tok)
         dh2 = d.buf(n_el * 2)
         k['silu_bwd'](d.q, _grid(n_el), None, da2, S['h2'], dh2, np.int32(n_el))
-        d.release(da2)
         dhh = d.buf(n_el * 2)
         self.gn2.backward(dh2, S['hh'], dhh)
-        d.release(dh2)
         # hh = c1 + tp
         dtp = d.down(dhh, (N, C, H * W)).astype(np.float32).sum(axis=2)
-        d.up_into(self.dbt, dtp.astype(np.float16))
+        # time_emb_proj 的 bias 是每通道的，要对 batch 求和（之前直接写 (N,C) ⇒ 形状不符）
+        d.up_into(self.dbt, dtp.sum(axis=0).astype(np.float16))
         dtp_b = d.up(np.ascontiguousarray(dtp.astype(np.float16)))
         if N < 8:
             dst_np = dtp @ d.down(self.wt, (C, self.temb_dim)).astype(np.float32)
@@ -163,7 +158,6 @@ class ResBlockT(object):
             dst = d.buf(N * self.temb_dim * 2)
             GEMM.hgemm_nn(dtp_b, self.wt, dst, N, self.temb_dim, C)
             GEMM.hgemm_tn(dtp_b, S['st'], self.dwt, self.temb_dim, C, N)
-        d.release(dtp_b)
         # conv1 反向
         dc1_tok = d.buf(N * H * W * C * 2)
         IC.K(d)['nchw2nhwc'](d.q, _grid(n_el), None, dhh, dc1_tok,
@@ -174,18 +168,13 @@ class ResBlockT(object):
                       N, self.Cin, H, W, C)
         d.up_into(self.db1, d.down(dc1_tok, (N * H * W, C)).astype(np.float32).sum(axis=0)
                   .astype(np.float16))
-        d.release(dc1_tok)
-        d.release(dhh)
         dh1 = d.buf(n_in * 2)
         k['silu_bwd'](d.q, _grid(n_in), None, da1, S['h1'], dh1, np.int32(n_in))
-        d.release(da1)
         dgn1 = d.buf(n_in * 2)
         self.gn1.backward(dh1, S['x'], dgn1)
-        d.release(dh1)
         if self.Cin == C:
             dx = d.buf(n_in * 2)
             k['add_half'](d.q, _grid(n_in), None, dgn1, dy, dx, np.int32(n_in))
-            d.release(dgn1)
         else:
             # shortcut 反向：dres = dy → dx_short = dy·Wsc；dWsc = dyᵀ·x
             dres_tok = d.buf(N * H * W * C * 2)
@@ -209,16 +198,11 @@ class ResBlockT(object):
                 w_np = d.down(self.wsc, (C, self.Cin)).astype(np.float32)
                 d.up_into(dxsc, np.ascontiguousarray(
                     (d.down(dres_tok, (N * H * W, C)).astype(np.float32) @ w_np).astype(np.float16)))
-            d.release(dres_tok)
-            d.release(x_tok)
             # dxsc 是 token(NHWC) 布局，dgn1 是 NCHW —— 必须先转置再相加
             dxsc_nchw = d.buf(n_in * 2)
             IC.K(d)['nhwc2nchw'](d.q, _grid(n_in), None, dxsc, dxsc_nchw,
                                  np.int32(N), np.int32(self.Cin), np.int32(H), np.int32(W))
             d.q.finish()
-            d.release(dxsc)
             dx = d.buf(n_in * 2)
             k['add_half'](d.q, _grid(n_in), None, dgn1, dxsc_nchw, dx, np.int32(n_in))
-            d.release(dgn1)
-            d.release(dxsc)
         return dx, dst

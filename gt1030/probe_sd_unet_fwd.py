@@ -52,4 +52,4 @@ with torch.no_grad():
 rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
 print("  整网前向 rel %.3e · std got %.4f / ref %.4f · %.0f ms"
       % (rel, got.std(), ref.std(), dt * 1e3))
-print("  trace 级数 %d（down %d + up %d）" % (len(net.trace), 2 * len(net.down), len(net.up_blocks)))
+print("  down %d 级 · up %d 级" % (len(net.down), len(net.up_blocks)))
