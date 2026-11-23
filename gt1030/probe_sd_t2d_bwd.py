@@ -15,18 +15,20 @@ from gt1030.sd_blocks import load_tensors
 from gt1030.sd_transformer_t2d import Transformer2D
 
 torch.set_num_threads(4)
+PREFIX = sys.argv[1] if len(sys.argv) > 1 else 'down_blocks.0.attentions.0.'
+print('  prefix =', PREFIX)
 CKPT = r"D:\models\models\bk-sdm-tiny\unet"
 sd = load_tensors(CKPT + r"\diffusion_pytorch_model.fp16.safetensors")
 from diffusers import UNet2DConditionModel
 cfg = json.load(open(CKPT + r"\config.json", encoding="utf-8"))
 unet = UNet2DConditionModel.from_config(cfg).float()
 unet.load_state_dict({k: torch.from_numpy(v.astype(np.float32)) for k, v in sd.items()})
-ref = unet.down_blocks[0].attentions[0].eval()
+ref = unet.get_submodule(PREFIX.rstrip('.')).eval()
 tb = ref.transformer_blocks[0]
 
 dev = C.DevCtx(arena_mb=2500, name="t2dbw").activate()
 N, H, W, Cc, Tk = 2, 8, 8, 320, 77
-blk = Transformer2D(dev, sd, 'down_blocks.0.attentions.0.', N, H, W)
+blk = Transformer2D(dev, sd, PREFIX, N, H, W)
 
 rng = np.random.default_rng(0)
 x_np = (rng.standard_normal((N, Cc, H, W)) * 0.5).astype(np.float32)

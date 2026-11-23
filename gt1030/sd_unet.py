@@ -115,6 +115,11 @@ class SDUNet(object):
                 self._grad('ups%d' % i, c * 9 * c)
                 self._grad('ups%d_b' % i, c)
 
+    def _bsnap(self, name, buf, c, h, w):
+        cb = getattr(self, 'snap_cb', None)
+        if cb is not None:
+            cb(name, buf, c, h, w)
+
     def _grad(self, name, n):
         if name not in self._gw:
             self._gw[name] = self.dev.buf(int(n) * 2)
@@ -216,9 +221,11 @@ class SDUNet(object):
         d.up_into(self.db_out, d.down(dy_tok, (N * self.H * self.W, Cout)).astype(np.float32)
                   .sum(axis=0).astype(np.float16))
         # 2) silu + norm_out
+        self._bsnap('conv_out', dy, Cout, self.H, self.W)
         dg = d.buf(N * C0 * self.H * self.W * 2)
         k['silu_bwd'](d.q, _grid(N * C0 * self.H * self.W), None, da, S['gn_out'], dg,
                       np.int32(N * C0 * self.H * self.W))
+        self._bsnap('conv_norm_out', dg, C0, self.H, self.W)
         dh = d.buf(N * C0 * self.H * self.W * 2)
         self.gn_out.backward(dg, S['up_last'], dh)
         # 3) up 块（逆序）：每一步的 skip 梯度用 res 下标记账
@@ -233,6 +240,7 @@ class SDUNet(object):
                 cols, sh = blk['up_cols']
                 dwv = self._grad('ups%d' % j, cur_c * 9 * cur_c)
                 dbv = self._grad('ups%d_b' % j, cur_c)
+                self._bsnap('up_blocks.%d.upsamplers.0' % j, dh, cur_c, hh, ww)
                 dup = d.buf(N * cur_c * hh * ww * 2)
                 CT.backward_t(d, dh, dup, dwv, wT, cols, sh, N, cur_c, hh, ww, cur_c)
                 d.up_into(dbv, d.down(dh, (N * hh * ww, cur_c)).astype(np.float32).sum(axis=0)
@@ -245,7 +253,9 @@ class SDUNet(object):
             for kk in (1, 0):
                 rb = blk['resnets'][kk]
                 at = blk['attns'][kk]
+                self._bsnap('up_blocks.%d.attentions.%d' % (j, kk), dh, cur_c, blk['h'], blk['w'])
                 dh = at.backward(dh, S['ctx'])
+                self._bsnap('up_blocks.%d.resnets.%d' % (j, kk), dh, cur_c, blk['h'], blk['w'])
                 dh, dst = rb.backward(dh, S['temb'])
                 temb_grad = dst if temb_grad is None else self._add(temb_grad, dst)
                 # 拆 cat → (hidden, skip)
@@ -271,6 +281,7 @@ class SDUNet(object):
                 cols, sh = self.down_cols[i]
                 dwv = self._grad('ds%d' % i, cur_c * 9 * cur_c)
                 dbv = self._grad('ds%d_b' % i, cur_c)
+                self._bsnap('down_blocks.%d.downsamplers.0' % i, dh, cur_c, blk['h'] // 2, blk['w'] // 2)
                 dxn = d.buf(N * cur_c * blk['h'] * blk['w'] * 2)
                 CT.backward_t(d, dh, dxn, dwv, wT, cols, sh, N, cur_c, blk['h'], blk['w'], cur_c)
                 d.up_into(dbv, d.down(dh, (N * sh[2] * sh[3], cur_c)).astype(np.float32)
@@ -279,12 +290,15 @@ class SDUNet(object):
             ki = idx_res[i]
             if ki in dskip:
                 dh = self._add(dh, dskip.pop(ki))
+            self._bsnap('down_blocks.%d.attentions.0' % i, dh, cur_c, blk['h'], blk['w'])
             dh = blk['at'].backward(dh, S['ctx'])
+            self._bsnap('down_blocks.%d.resnets.0' % i, dh, cur_c, blk['h'], blk['w'])
             dh, dst = blk['rb'].backward(dh, S['temb'])
             temb_grad = dst if temb_grad is None else self._add(temb_grad, dst)
         # 5) conv_in
         if 0 in dskip:
             dh = self._add(dh, dskip.pop(0))
+        self._bsnap('conv_in', dh, C0, self.H, self.W)
         dx_tok = d.buf(N * C0 * self.H * self.W * 2)
         IC.K(d)['nchw2nhwc'](d.q, _grid(N * C0 * self.H * self.W), None, dh, dx_tok,
                              np.int32(N), np.int32(C0), np.int32(self.H), np.int32(self.W))
