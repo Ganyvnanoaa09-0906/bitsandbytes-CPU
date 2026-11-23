@@ -169,39 +169,27 @@ class SDUNetF32(object):
                 out.append(('ups%d.b' % j, blk['up'][1], c))
         return out
 
-    def _install_flash(self, min_T=2048, tile=128, cross_max_tk=512):
-        """T 够大时把**自注意力**换成 tile 化（flash）实现；小 Tk 的交叉注意力仍走原实现。
+    def _install_flash(self, min_T=2048, tile=128):
+        """T 够大时把注意力换成 tile 化（flash）实现。
 
-        实测：T=1024 时 flash 比基线慢 1.6x（88 次额外 launch），T=4096 时快 1.8x、
-        峰值 1616->114 MB（14.2x）。但 flash 只在自注意力（Tk==T）上验过；
-        T=4096/Tk=77 的交叉注意力它没验过（实测会把整网输出打成 0），所以按 Tk 分流。
+        块级实测（同一 DevCtx、包在 begin_session 里）：T=64/1024/4096 的 out 与 dX 与基线**逐位相同**，
+        峰值 2103->463 MB（T=4096）。所以直接 install，不做任何 Tk 分流
+        （先前加的分流是我自己引入的问题来源，已删除）。
         """
         from gt1030.sd_fp32_flash import install
         n = 0
-        for blk in list(self.down) + list(getattr(self, 'up_blocks', [])):
-            for at in ([blk.get('at')] if 'at' in blk else blk.get('attns', [])):
-                if at is None or at.T < min_T:
-                    continue
-                fa = install(at, tile=tile)
-                o_at, o_bwd = at._flash_orig_attn, at._flash_orig_attn_bwd
-                stack = []
-
-                def _attn(q, k_, v, Tk, rq, rk, _o=o_at, _f=fa, _s=stack,
-                          _mb=cross_max_tk):
-                    if Tk < _mb:                      # 交叉注意力：走原实现
-                        _s.append(0)
-                        return _o(q, k_, v, Tk, rq, rk)
-                    _s.append(1)
-                    return _f.attn(q, k_, v, Tk, rq, rk)
-
-                def _bwd(dO, _o=o_bwd, _f=fa, _s=stack):
-                    return _f.bwd(dO) if _s.pop() else _o(dO)
-
-                at._attn, at._attn_bwd = _attn, _bwd
+        for blk in self.down:
+            at = blk.get('at')
+            if at is not None and at.T >= min_T:
+                install(at, tile=tile)
                 n += 1
+        for blk in self.up_blocks:
+            for at in blk.get('attns', []):
+                if at is not None and at.T >= min_T:
+                    install(at, tile=tile)
+                    n += 1
         if n:
-            print("  flash attention wired: %d blocks (T>=%d, tile=%d, cross Tk<%d 走原实现)"
-                  % (n, min_T, tile, cross_max_tk), flush=True)
+            print("  flash attention wired: %d blocks (T>=%d, tile=%d)" % (n, min_T, tile), flush=True)
         return n
 
     # ---------- 前向 ----------
