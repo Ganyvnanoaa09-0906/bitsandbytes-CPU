@@ -176,7 +176,8 @@ python -u gt1030\soak_igpu.py --minutes 10
 3. **UNet 训练已跑通（小拓扑）** —— 完整拓扑（conv_in/Down/Mid(含 cross-attn)/Up+跳连/head）
    与 torch **同权重对拍 fwd 7.57e-03 / dX 7.05e-03**，逐级 ≤6e-03；40 步 SGD loss 2.05 → 1.87（−8.9%）。
    **常驻训练也成立**：device Adam + 一步一回收，68.5 ms/步、驻留量恒定 3.1 MB、300 步 loss −69.6%。
-   仍缺：真实 SD 权重与 latent/文本数据。
+   真实 SD 权重（bk-sdm-tiny, 323M）已能**组装整网并跑通前向（rel 5.6e-02）**；
+   整网反向尚未通过（逐组对拍 ~1e+00），诊断见 A.17.33。
 4. **32 KB 片上预算是硬墙** —— 再大的 tile 需多趟载入，收益要重新评估。
 5. **碎片已到收益边界** —— 继续抠单 kernel 不如做算子融合。
 
