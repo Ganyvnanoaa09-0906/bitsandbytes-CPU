@@ -207,6 +207,9 @@ class Transformer2D(object):
 
     # ---------------- 反向辅助 ----------------
     def _grad(self, name, n, shape=None):
+        if not hasattr(self, 'grad_n'):
+            self.grad_n = {}
+        self.grad_n[name] = int(n)
         if name not in self.grads:
             self.grads[name] = self.dev.buf(int(n) * 2)
         return self.grads[name]
