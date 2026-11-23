@@ -35,7 +35,7 @@ GN_SRC = r"""
 // (rows, cols) 的 LayerNorm（diffusers 的 nn.LayerNorm，fp16 in/out，fp32 统计）
 __kernel void ln_fwd(__global const half* x, __global const half* w, __global const half* b,
                      __global half* y, int rows, int cols, float eps) {
-    int r = get_global_id(0);
+    int r = get_group_id(0);          // 一行一个 workgroup
     if (r >= rows) return;
     __local float buf[256];
     int lid = get_local_id(0), lsz = get_local_size(0);
@@ -68,7 +68,7 @@ __kernel void ln_fwd(__global const half* x, __global const half* w, __global co
 // forward 里保存 mean/inv 供反向用
 __kernel void ln_stats(__global const half* x, __global float* mean, __global float* inv,
                        int rows, int cols, float eps) {
-    int r = get_global_id(0);
+    int r = get_group_id(0);          // ★ 一行一个 workgroup（原先误用 global_id，local=64 时混行）
     if (r >= rows) return;
     __local float buf[256];
     int lid = get_local_id(0), lsz = get_local_size(0);
@@ -108,7 +108,7 @@ __kernel void ln_apply(__global const half* x, __global const half* w, __global 
 __kernel void ln_bwd(__global const half* dy, __global const half* x, __global const half* w,
                      __global const float* mean, __global const float* inv,
                      __global half* dx, int rows, int cols) {
-    int r = get_global_id(0);
+    int r = get_group_id(0);          // 一行一个 workgroup
     if (r >= rows) return;
     __local float b1[256];
     __local float b2[256];
