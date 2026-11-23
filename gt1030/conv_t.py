@@ -102,10 +102,10 @@ __kernel void col2im_t(__global const half* dcols, __global half* dx,
     float acc = 0.f;
     __global const half* base = dcols + (long)(c * KH * KW) * M;
     for (int kh = 0; kh < KH; ++kh) {
-        int oh = ih + PH - kh;
+        int nh = ih + PH - kh; if (nh < 0 || (nh % SH) != 0) continue; int oh = nh / SH;
         if (oh < 0 || oh >= OH) continue;
         for (int kw = 0; kw < KW; ++kw) {
-            int ow = iw + PW - kw;
+            int nw = iw + PW - kw; if (nw < 0 || (nw % SW) != 0) continue; int ow = nw / SW;
             if (ow < 0 || ow >= OW) continue;
             int m = (n * OH + oh) * OW + ow;
             acc += (float)base[((long)(kh * KW + kw)) * M + m];
