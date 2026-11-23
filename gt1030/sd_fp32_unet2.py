@@ -94,6 +94,45 @@ class SDUNetF32b(object):
         env.dev.up_into(self.gn_out.beta, g('conv_norm_out.bias'))
         self.temb_np = None
 
+    def param_list(self):
+        out = [('conv_in.w', self.w_in, self.Cin * 9 * self.C0),
+               ('conv_in.b', self.b_in, self.Cin),
+               ('conv_out.w', self.w_out, self.C0 * 9 * self.Cout),
+               ('conv_out.b', self.b_out, self.Cout),
+               ('gn_out.w', self.gn_out.gamma, self.C0),
+               ('gn_out.b', self.gn_out.beta, self.C0)]
+        for i, blk in enumerate(self.down):
+            for kk, rb in enumerate(blk['resnets']):
+                for nm, (buf, n) in rb.param_map().items():
+                    out.append(('down%d_%d.%s' % (i, kk, nm), buf, n))
+            if blk['has_attn']:
+                for kk, at in enumerate(blk['attns']):
+                    for nm, (buf, n) in at.param_map().items():
+                        out.append(('down%d_%d.attn.%s' % (i, kk, nm), buf, n))
+            if blk['dn'] is not None:
+                c = blk['resnets'][-1].C
+                out.append(('ds%d.w' % i, blk['dn'][0], c * 9 * c))
+                out.append(('ds%d.b' % i, blk['dn'][1], c))
+        for tag, rb in (('mid0', self.mid[0]), ('mid2', self.mid[-1])):
+            for nm, (buf, n) in rb.param_map().items():
+                out.append(('%s.%s' % (tag, nm), buf, n))
+        if len(self.mid) == 3:
+            for nm, (buf, n) in self.mid[1].param_map().items():
+                out.append(('mid_attn.%s' % nm, buf, n))
+        for j, blk in enumerate(self.up_blocks):
+            for kk, rb in enumerate(blk['resnets']):
+                for nm, (buf, n) in rb.param_map().items():
+                    out.append(('up%d_%d.%s' % (j, kk, nm), buf, n))
+            if blk['has_attn']:
+                for kk, at in enumerate(blk['attns']):
+                    for nm, (buf, n) in at.param_map().items():
+                        out.append(('up%d_%d.attn.%s' % (j, kk, nm), buf, n))
+            if blk['up'] is not None:
+                c = blk['resnets'][-1].C
+                out.append(('ups%d.w' % j, blk['up'][0], c * 9 * c))
+                out.append(('ups%d.b' % j, blk['up'][1], c))
+        return out
+
     # ---------- 工具 ----------
     def _tok2nchw(self, tok, c, h, w):
         d, k = self.env.dev, self.env.k
@@ -137,6 +176,7 @@ class SDUNetF32b(object):
         cur_c = self.C0
         res = [(h, cur_c, self.H, self.W)]
         self.down_meta = {}
+        self.down_idx = {}
         for i, blk in enumerate(self.down):
             for kk, rb in enumerate(blk['resnets']):
                 h = rb.forward(h, temb)
@@ -144,12 +184,14 @@ class SDUNetF32b(object):
                 if blk['has_attn']:
                     h = blk['attns'][kk].forward(h, ctx_tok)
                 res.append((h, cur_c, blk['h'], blk['w']))
+                self.down_idx.setdefault(i, {'res': [], 'dn': None})['res'].append(len(res) - 1)
             if blk['dn'] is not None:
                 blk['dn_in'] = h
                 h, cols, sh = self._conv(h, blk['dn'][0], blk['dn'][1], cur_c, cur_c,
                                           blk['h'], blk['w'], K=3, stride=2, pad=1)
                 self.down_meta[i] = (cols, sh)
                 res.append((h, cur_c, sh[2], sh[3]))
+                self.down_idx[i]['dn'] = len(res) - 1
         # mid
         h = self.mid[0].forward(h, temb)
         cur_c = self.mid[0].C
@@ -206,3 +248,129 @@ class SDUNetF32b(object):
                                          self.H, self.W)
         self.saved.update(gn_out=g_out, a=a, cols_out=cols_out, sh_out=sh_out)
         return y
+
+    # ---------- 反向 ----------
+    def backward(self, dy, ctx_tok):
+        env, d, k = self.env, self.env.dev, self.env.k
+        S = self.saved
+        C0, Cin, Cout = self.C0, self.Cin, self.Cout
+        self._pop_index = {(a, b): c for a, b, c in S['pop_order']}
+        grads = {}
+        # conv_out
+        dy_tok = self._nchw2tok(dy, Cout, self.H, self.W)
+        da, dw_out, db_out = conv_bwd(env, dy_tok, S['a'], self.w_out, S['cols_out'],
+                                      S['sh_out'], self.N, C0, self.H, self.W, Cout)
+        grads['conv_out.w'] = (dw_out, C0 * 9 * Cout)
+        grads['conv_out.b'] = (db_out, Cout)
+        g_ = d.buf(self.N * C0 * self.H * self.W * 4)
+        k['f32_silu_bwd'](d.q, _grid(self.N * C0 * self.H * self.W), None, da, S['gn_out'], g_,
+                          np.int32(self.N * C0 * self.H * self.W))
+        dh = self.gn_out.backward(g_, S['up_last'])
+        grads['gn_out.w'] = (self.gn_out.dgamma, C0)
+        grads['gn_out.b'] = (self.gn_out.dbeta, C0)
+        temb_grad = None
+
+        def take_rb(grads, rb, tag, temb_grad, dst):
+            grads[tag + '.w1'] = (rb.dw1T, rb.Cin * 9 * rb.C)
+            grads[tag + '.w2'] = (rb.dw2T, rb.C * 9 * rb.C)
+            grads[tag + '.wt'] = (rb.dwt, rb.C * self.temb_dim)
+            grads[tag + '.bt'] = (rb.dbt, rb.C)
+            grads[tag + '.b1'] = (rb.db1, rb.C)
+            grads[tag + '.b2'] = (rb.db2, rb.C)
+            grads[tag + '.gn1.g'] = (rb.gn1.dgamma, rb.Cin)
+            grads[tag + '.gn1.b'] = (rb.gn1.dbeta, rb.Cin)
+            grads[tag + '.gn2.g'] = (rb.gn2.dgamma, rb.C)
+            grads[tag + '.gn2.b'] = (rb.gn2.dbeta, rb.C)
+            if rb.wsc is not None:
+                grads[tag + '.wsc'] = (rb.dsc, rb.C * rb.Cin)
+                grads[tag + '.bsc'] = (rb.dbsc, rb.C)
+            return dst if temb_grad is None else self._add(temb_grad, dst)
+
+        def take_at(grads, at, tag):
+            for gk, gb in at.grads.items():
+                grads[tag + '.' + gk] = (gb, at.grad_n[gk])
+
+        # up（逆序）
+        dskip = {}
+        cur_c = self.mid[-1].C
+        for j in reversed(range(len(self.up_blocks))):
+            blk = self.up_blocks[j]
+            if blk['up'] is not None:
+                cols, sh = blk['up_meta']
+                hh, ww = sh[2], sh[3]
+                dh_tok = self._nchw2tok(dh, cur_c, hh, ww)
+                dup, dwv, dbv = conv_bwd(env, dh_tok, blk['up_in'], blk['up'][0], cols, sh,
+                                         self.N, cur_c, hh, ww, cur_c)
+                grads['ups%d.w' % j] = (dwv, cur_c * 9 * cur_c)
+                grads['ups%d.b' % j] = (dbv, cur_c)
+                dh2 = d.buf(self.N * cur_c * blk['h'] * blk['w'] * 4)
+                k['f32_downsample2'](d.q, _grid(self.N * cur_c * blk['h'] * blk['w']), None,
+                                     dup, dh2, np.int32(self.N), np.int32(cur_c),
+                                     np.int32(blk['h']), np.int32(blk['w']))
+                dh = dh2
+            for kk in reversed(range(len(blk['resnets']))):
+                rb = blk['resnets'][kk]
+                if blk['has_attn']:
+                    dh = blk['attns'][kk].backward(dh, ctx_tok)
+                    take_at(grads, blk['attns'][kk], 'up%d_%d.attn' % (j, kk))
+                dh, dst = rb.backward(dh, S['temb'])
+                temb_grad = take_rb(grads, rb, 'up%d_%d' % (j, kk), temb_grad, dst)
+                ridx = self._pop_index[(j, kk)]
+                skip_c = S['res_meta'][ridx][0]
+                cur_c = rb.Cin - skip_c
+                dc1 = d.buf(self.N * cur_c * blk['h'] * blk['w'] * 4)
+                dc2 = d.buf(self.N * skip_c * blk['h'] * blk['w'] * 4)
+                k['f32_split2'](d.q, _grid(self.N * rb.Cin * blk['h'] * blk['w']), None,
+                                dh, dc1, dc2, np.int32(self.N), np.int32(cur_c),
+                                np.int32(skip_c), np.int32(blk['h'] * blk['w']))
+                dh = dc1
+                dskip[ridx] = dc2
+        # mid（逆序）
+        if len(self.mid) == 3:
+            dh, dst = self.mid[2].backward(dh, S['temb'])
+            temb_grad = take_rb(grads, self.mid[2], 'mid2', temb_grad, dst)
+            dh = self.mid[1].backward(dh, ctx_tok)
+            take_at(grads, self.mid[1], 'mid_attn')
+            dh, dst = self.mid[0].backward(dh, S['temb'])
+            temb_grad = take_rb(grads, self.mid[0], 'mid0', temb_grad, dst)
+        else:
+            dh, dst = self.mid[0].backward(dh, S['temb'])
+            temb_grad = take_rb(grads, self.mid[0], 'mid0', temb_grad, dst)
+        # down（逆序）—— skip 下标全部来自前向实测
+        for i in reversed(range(len(self.down))):
+            blk = self.down[i]
+            cur_c = blk['resnets'][-1].C
+            if blk['dn'] is not None:
+                ridx = self.down_idx[i]['dn']
+                if ridx in dskip:
+                    dh = self._add(dh, dskip.pop(ridx))
+                cols_dn, sh_dn = self.down_meta[i]
+                dh_tok = self._nchw2tok(dh, cur_c, sh_dn[2], sh_dn[3])
+                dxn, dwv, dbv = conv_bwd(env, dh_tok, blk['dn_in'], blk['dn'][0], cols_dn,
+                                         sh_dn, self.N, cur_c, blk['h'], blk['w'], cur_c,
+                                         K=3, stride=2, pad=1)
+                grads['ds%d.w' % i] = (dwv, cur_c * 9 * cur_c)
+                grads['ds%d.b' % i] = (dbv, cur_c)
+                dh = dxn
+            for kk in reversed(range(len(blk['resnets']))):
+                ridx = self.down_idx[i]['res'][kk]
+                if ridx in dskip:
+                    dh = self._add(dh, dskip.pop(ridx))
+                rb = blk['resnets'][kk]
+                if blk['has_attn']:
+                    dh = blk['attns'][kk].backward(dh, ctx_tok)
+                    take_at(grads, blk['attns'][kk], 'down%d_%d.attn' % (i, kk))
+                dh, dst = rb.backward(dh, S['temb'])
+                temb_grad = take_rb(grads, rb, 'down%d_%d' % (i, kk), temb_grad, dst)
+        # 剩下的 skip（conv_in 及沿途未被消费的）
+        for ridx in sorted(dskip):
+            dh = self._add(dh, dskip[ridx])
+        # conv_in
+        dh_tok = self._nchw2tok(dh, C0, self.H, self.W)
+        dx, dw_in, db_in = conv_bwd(env, dh_tok, S['x_in'], self.w_in, S['cols_in'], S['sh_in'],
+                                    self.N, Cin, self.H, self.W, C0)
+        grads['conv_in.w'] = (dw_in, Cin * 9 * C0)
+        grads['conv_in.b'] = (db_in, Cin)
+        self.grads = grads
+        self.temb_grad = temb_grad
+        return dx
