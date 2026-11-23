@@ -192,12 +192,18 @@ __kernel void f32_gn_bwd(__global const float* dy, __global const float* x,
     __local float b2[256];
     float a = 0.f, bb = 0.f;
     int cbase = (r % G) * (C / G);
-    for (int i = lid; i < cols; i += lsz) {
-        int c = cbase + i / HW;
-        long idx = (long)(r / G) * C * HW + (long)c * HW + (i % HW);
-        float g = dy[idx] * gamma[c];
-        float nv = (x[idx] - mean[r]) * rstd[r];
-        a += g; bb += g * nv;
+    int cg = C / G;
+    float m_r = mean[r], rs_r = rstd[r];
+    // ★ 外层按通道、内层按像素：消掉每元素的 i/HW 与 i%HW（整数除法很贵）
+    for (int cc = 0; cc < cg; ++cc) {
+        long cbase_i = ((long)(r / G) * C + cbase + cc) * HW;
+        float gm = gamma[cbase + cc];
+        for (int j = lid; j < HW; j += lsz) {
+            long idx = cbase_i + j;
+            float g = dy[idx] * gm;
+            float nv = (x[idx] - m_r) * rs_r;
+            a += g; bb += g * nv;
+        }
     }
     b1[lid] = a; b2[lid] = bb;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -206,12 +212,15 @@ __kernel void f32_gn_bwd(__global const float* dy, __global const float* x,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     float ma = b1[0] / cols, mb = b2[0] / cols;
-    for (int i = lid; i < cols; i += lsz) {
-        int c = cbase + i / HW;
-        long idx = (long)(r / G) * C * HW + (long)c * HW + (i % HW);
-        float g = dy[idx] * gamma[c];
-        float nv = (x[idx] - mean[r]) * rstd[r];
-        dx[idx] = rstd[r] * (g - ma - nv * mb);
+    for (int cc = 0; cc < cg; ++cc) {
+        long cbase_i = ((long)(r / G) * C + cbase + cc) * HW;
+        float gm = gamma[cbase + cc];
+        for (int j = lid; j < HW; j += lsz) {
+            long idx = cbase_i + j;
+            float g = dy[idx] * gm;
+            float nv = (x[idx] - m_r) * rs_r;
+            dx[idx] = rs_r * (g - ma - nv * mb);
+        }
     }
 }
 // ---- LayerNorm ----
