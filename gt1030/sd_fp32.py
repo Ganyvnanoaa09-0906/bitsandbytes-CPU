@@ -30,12 +30,13 @@ __kernel void f32_im2col(__global const float* x, __global float* cols,
     int k = (int)(idx % KK);
     long m = idx / KK;
     int w2 = (int)(m % OW); long t = m / OW;
-    int h2 = (int)(t % OH); long nc = t / OH;
-    int n = (int)(nc / C), c = (int)(nc % C);
+    int h2 = (int)(t % OH), n = (int)(t / OH);
+    // 通道来自 k（cc），样本来自 m；早先把 m 当成了 (n*C+c) 的展平，
+    // 于是 n 永远算成 0（N=1 时恰好正确 —— 那次"精确通过"是假阳性）。
     int kw = k % K, kh = (k / K) % K, cc = k / (K * K);
     int ih = h2 * stride - pad + kh, iw = w2 * stride - pad + kw;
     float v = 0.f;
-    if (ih >= 0 && ih < H && iw >= 0 && iw < W && cc < C)
+    if (ih >= 0 && ih < H && iw >= 0 && iw < W)
         v = x[((long)n * C + cc) * H * W + (long)ih * W + iw];
     cols[k * (long)(N * OH * OW) + m] = v;   // k-major
 }

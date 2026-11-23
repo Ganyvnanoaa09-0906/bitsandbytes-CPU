@@ -46,7 +46,7 @@ x_dev = env.up(x_np)
 y = blk.forward(x_dev, temb_dev)
 dev.q.finish()
 M = N * H * W
-got = env.down(y, (M, blk.C)).reshape(N, H, W, blk.C).transpose(0, 3, 1, 2)
+got = env.down(y, (N, blk.C, H, W))   # fp32 ResBlock 输出是 NCHW
 
 xt = torch.from_numpy(x_np).requires_grad_(True)
 ro = ref(xt, temb_ref)
