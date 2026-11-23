@@ -173,8 +173,10 @@ python -u gt1030\soak_igpu.py --minutes 10
    只能靠**算子融合**（多层合成一次大 GEMM）解决。
 2. **batch 无法放大** —— 30.5M AR 在 B=4 就要 >4.4 GB。要放大只能 gradient checkpointing；
    注意 GEMM 效率在 B≥2 已饱和，所以放大 batch 的收益只在减少 launch/同步次数。
-3. **UNet 只有前向** —— `igpu_unet_full_dev` 是推理链（rel 1.23e-02），训练需补反向
-   （卷积反向与注意力反向都已具备，缺的是层间组装的正确性验证）。
+3. **UNet 训练已跑通（小拓扑）** —— 完整拓扑（conv_in/Down/Mid(含 cross-attn)/Up+跳连/head）
+   与 torch **同权重对拍 fwd 7.57e-03 / dX 7.05e-03**，逐级 ≤6e-03；40 步 SGD loss 2.05 → 1.87（−8.9%）。
+   **常驻训练也成立**：device Adam + 一步一回收，68.5 ms/步、驻留量恒定 3.1 MB、300 步 loss −69.6%。
+   仍缺：真实 SD 权重与 latent/文本数据。
 4. **32 KB 片上预算是硬墙** —— 再大的 tile 需多趟载入，收益要重新评估。
 5. **碎片已到收益边界** —— 继续抠单 kernel 不如做算子融合。
 
@@ -189,4 +191,5 @@ python -u gt1030\soak_igpu.py --minutes 10
 | 利用率天花板？| GEMM 34% / MLP 27–29% / 卷积内部 GEMM 17–26% / AR 步 14% |
 | 最大的坑？| WDDM 看门狗、单 context buffer 数上限、**写不合并**（cols 0.36 GB/s）|
 | 内存上限？| 单次分配 4.74 GB，与系统共享 6.08 GB |
+| UNet 训练？| **跑通了且能常驻**：对拍 7.57e-03 / 7.05e-03，68.5 ms/步，驻留 3.1 MB 恒定，300 步 loss −69.6% |
 | 最值钱的一条经验？| 先把"慢"拆成"算"和"搬"再动手 |
