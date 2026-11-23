@@ -17,7 +17,7 @@ import gt1030.igpu_ctx as C
 from gt1030.sd_blocks import load_tensors
 from gt1030.sd_fp32 import F32
 from gt1030.sd_fp32_unet import SDUNetF32
-from gt1030.sd_fp32_adam import AdamF32
+from gt1030.sd_fp32_adam2 import AdamF32HalfMV as AdamF32
 
 CKPT = r"D:\models\models\bk-sdm-tiny\unet"
 sd = load_tensors(CKPT + r"\diffusion_pytorch_model.fp16.safetensors")
