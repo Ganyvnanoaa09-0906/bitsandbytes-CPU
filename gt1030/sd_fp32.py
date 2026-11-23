@@ -223,6 +223,50 @@ __kernel void f32_gn_bwd(__global const float* dy, __global const float* x,
         }
     }
 }
+// GroupNorm 反向的 local-memory 版：把 g 与 nv 留在本地存储里，
+// 省掉第二遍对 dy / x 的重读（cols 小到能装进 32 KB 时用；否则回落两遍版）
+__kernel void f32_gn_bwd_loc(__global const float* dy, __global const float* x,
+                             __global const float* mean, __global const float* rstd,
+                             __global const float* gamma, __global float* dx,
+                             int N, int C, int HW, int G, int cols) {
+    int r = get_group_id(0);
+    int lid = get_local_id(0), lsz = get_local_size(0);
+    __local float lg[3072];
+    __local float lv[3072];
+    __local float b1[256];
+    __local float b2[256];
+    int cbase = (r % G) * (C / G);
+    int cg = C / G;
+    float m_r = mean[r], rs_r = rstd[r];
+    float a = 0.f, bb = 0.f;
+    for (int cc = 0; cc < cg; ++cc) {
+        long cbase_i = ((long)(r / G) * C + cbase + cc) * HW;
+        float gm = gamma[cbase + cc];
+        for (int j = lid; j < HW; j += lsz) {
+            long idx = cbase_i + j;
+            int t = cc * HW + j;
+            float g = dy[idx] * gm;
+            float nv = (x[idx] - m_r) * rs_r;
+            lg[t] = g; lv[t] = nv;
+            a += g; bb += g * nv;
+        }
+    }
+    b1[lid] = a; b2[lid] = bb;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = lsz >> 1; off > 0; off >>= 1) {
+        if (lid < off) { b1[lid] += b1[lid + off]; b2[lid] += b2[lid + off]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float ma = b1[0] / cols, mb = b2[0] / cols;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int cc = 0; cc < cg; ++cc) {
+        long cbase_i = ((long)(r / G) * C + cbase + cc) * HW;
+        for (int j = lid; j < HW; j += lsz) {
+            int t = cc * HW + j;
+            dx[cbase_i + j] = rs_r * (lg[t] - ma - lv[t] * mb);
+        }
+    }
+}
 // ---- LayerNorm ----
 __kernel void f32_ln_stats(__global const float* x, __global float* mean, __global float* rstd,
                            int rows, int cols, float eps) {
@@ -460,7 +504,7 @@ class F32(object):
             'f32_im2col', 'f32_col2im', 'f32_nhwc2nchw', 'f32_nchw2nhwc', 'f32_add',
             'f32_add_inplace', 'f32_scale', 'f32_scale_add', 'f32_add_row', 'f32_add_chan',
             'f32_colsum_rows', 'f32_colsum_axis2', 'f32_silu', 'f32_silu_bwd',
-            'f32_gn_stats', 'f32_gn_apply', 'f32_gn_bwd', 'f32_ln_stats', 'f32_ln_apply',
+            'f32_gn_stats', 'f32_gn_apply', 'f32_gn_bwd', 'f32_gn_bwd_loc', 'f32_ln_stats', 'f32_ln_apply',
             'f32_ln_bwd', 'f32_geglu', 'f32_geglu_bwd', 'f32_softmax', 'f32_softmax_bwd',
             'f32_softmax_bwd_s', 'f32_split_heads', 'f32_merge_heads', 'f32_cat2', 'f32_split2', 'f32_upsample2',
             'f32_downsample2', 'f32_timestep']}

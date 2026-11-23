@@ -57,9 +57,16 @@ class GroupNormF32(object):
     def backward(self, dy, x):
         d, k = self.env.dev, self.env.k
         dx = d.buf(self.N * self.C * self.H * self.W * 4)
-        k['f32_gn_bwd'](d.q, (self.rows * 256,), (256,), dy, x, self.mean, self.rstd,
-                        self.gamma, dx, np.int32(self.N), np.int32(self.C),
-                        np.int32(self.H * self.W), np.int32(self.G), np.int32(self.cols))
+        # A/B 实测：cols=2560 时单遍版 1.23× 更快；但 cols=1280/640 时 0.72×/0.58×（本地存储吃占位率）
+        if 2048 <= self.cols <= 3072:
+            k['f32_gn_bwd_loc'](d.q, (self.rows * 256,), (256,), dy, x, self.mean, self.rstd,
+                                self.gamma, dx, np.int32(self.N), np.int32(self.C),
+                                np.int32(self.H * self.W), np.int32(self.G),
+                                np.int32(self.cols))
+        else:
+            k['f32_gn_bwd'](d.q, (self.rows * 256,), (256,), dy, x, self.mean, self.rstd,
+                            self.gamma, dx, np.int32(self.N), np.int32(self.C),
+                            np.int32(self.H * self.W), np.int32(self.G), np.int32(self.cols))
         # gamma/beta 的梯度（host 计算，量很小）
         x_np = d.down(x, (self.N * self.C * self.H * self.W,), np.float32)
         dy_np = d.down(dy, (self.N * self.C * self.H * self.W,), np.float32)
