@@ -62,7 +62,8 @@ class Transformer2DF32(object):
         d, k = self.env.dev, self.env.k
         dW = self.grads.setdefault(name + '.w', d.buf(cin * cout * 4))
         self.grad_n[name + '.w'] = cin * cout
-        self.env.gemm_nt(dy, x, dW, cout, cin, rows)              # dW(cout,cin)
+        # C(cin,cout) = Σ_rows x[row,cin]·dy[row,cout] ⇒ A=(k=rows,m=cin)=x, B=(k=rows,n=cout)=dy
+        self.env.gemm_tn(x, dy, dW, cin, cout, rows)
         db = self.grads.setdefault(name + '.b', d.buf(cout * 4))
         self.grad_n[name + '.b'] = cout
         k['f32_colsum_rows'](d.q, _grid(cout), None, dy, db, np.int32(rows), np.int32(cout))
@@ -90,10 +91,10 @@ class Transformer2DF32(object):
         dx = d.buf(rows * self.C * 4)
         k['f32_ln_bwd'](d.q, (rows * 256,), (256,), dy, x, w, mean, rstd, dx,
                         np.int32(rows), np.int32(self.C))
-        dy_np = d.down(dy, (rows, self.C))
-        x_np = d.down(x, (rows, self.C))
-        m = d.down(mean, (rows,))
-        r = d.down(rstd, (rows,))
+        dy_np = d.down(dy, (rows, self.C), np.float32)
+        x_np = d.down(x, (rows, self.C), np.float32)
+        m = d.down(mean, (rows,), np.float32)
+        r = d.down(rstd, (rows,), np.float32)
         nrm = (x_np - m[:, None]) * r[:, None]
         for nm, val in (('w', (dy_np * nrm).sum(0)), ('b', dy_np.sum(0))):
             key = 'ln%d.%s' % (idx + 1, nm)
@@ -209,8 +210,9 @@ class Transformer2DF32(object):
         k['f32_nchw2nhwc'](d.q, _grid(N * C * H * W), None, dy, dy_tok,
                             np.int32(N), np.int32(C), np.int32(H), np.int32(W))
         dp_out = self._lin_bwd(dy_tok, S['h3'], self.wp_out, 'p_out', rows, C, C)
-        dh = d.buf(rows * C * 4)
-        k['f32_add'](d.q, _grid(rows * C), None, dp_out, dy_tok, dh, np.int32(rows * C))
+        # y = x + proj_out(h3)：h3 的梯度只有 proj_out 那一路，
+        # 残差 dy 属于**块输入** x，在最后和 GroupNorm 那一路相加（早先在这里多加了一次）
+        dh = dp_out
         # 2) FFN
         do3 = dh
         dg2 = self._lin_bwd(do3, S['g2'], self.wf2, 'ff2', rows, self.inner, C)
