@@ -145,5 +145,6 @@ def backward_t(dev, dy, dx, dw, wT, cols, shape, N, C, H, W, Co, K=3, stride=1, 
                    np.int32(N), np.int32(C), np.int32(H), np.int32(W),
                    np.int32(K), np.int32(K), np.int32(OH), np.int32(OW),
                    np.int32(stride), np.int32(stride), np.int32(pad), np.int32(pad))
+    dev.q.finish()          # ★ 同上：col2im_t 还在读 dcols
     dev.release(dcols)
     return dx, dw
