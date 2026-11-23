@@ -283,7 +283,10 @@ class SDUNet(object):
                 dbv = self._grad('ds%d_b' % i, cur_c)
                 self._bsnap('down_blocks.%d.downsamplers.0' % i, dh, cur_c, blk['h'] // 2, blk['w'] // 2)
                 dxn = d.buf(N * cur_c * blk['h'] * blk['w'] * 2)
-                CT.backward_t(d, dh, dxn, dwv, wT, cols, sh, N, cur_c, blk['h'], blk['w'], cur_c)
+                # 下采样是 stride-2 卷积：col2im 必须用同样的 stride（fp32 版就是这里漏了，
+                # 表现为"形状对、值全错"；fp16 版同样漏了，所以之前的 dX 0.64 里混了这个 bug）
+                CT.backward_t(d, dh, dxn, dwv, wT, cols, sh, N, cur_c, blk['h'], blk['w'],
+                              cur_c, K=3, stride=2, pad=1)
                 d.up_into(dbv, d.down(dh, (N * sh[2] * sh[3], cur_c)).astype(np.float32)
                           .sum(axis=0).astype(np.float16))
                 dh = dxn

@@ -126,36 +126,28 @@ class Transformer2DF32(object):
         return dx
 
     def _attn(self, q, k_, v, Tk, rows_q, rows_k):
+        """批量注意力：所有 (样本×头) 一次算完，不再逐头 launch。"""
         d, k, N = self.env.dev, self.env.k, self.N
         heads, dh, T = self.heads, self.dh, self.T
-        qh = d.buf(N * heads * T * dh * 4)
-        kh = d.buf(N * heads * Tk * dh * 4)
-        vh = d.buf(N * heads * Tk * dh * 4)
-        k['f32_split_heads'](d.q, _grid(N * heads * T * dh), None, q, qh,
+        B = N * heads
+        qh = d.buf(B * T * dh * 4)
+        kh = d.buf(B * Tk * dh * 4)
+        vh = d.buf(B * Tk * dh * 4)
+        k['f32_split_heads'](d.q, _grid(B * T * dh), None, q, qh,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
-        k['f32_split_heads'](d.q, _grid(N * heads * Tk * dh), None, k_, kh,
+        k['f32_split_heads'](d.q, _grid(B * Tk * dh), None, k_, kh,
                              np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
-        k['f32_split_heads'](d.q, _grid(N * heads * Tk * dh), None, v, vh,
+        k['f32_split_heads'](d.q, _grid(B * Tk * dh), None, v, vh,
                              np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
-        S = d.buf(N * heads * T * Tk * 4)
-        P = d.buf(N * heads * T * Tk * 4)
-        O = d.buf(N * heads * T * dh * 4)
-        import pyopencl as cl
-        qb, kb, vb = d.buf(T * dh * 4), d.buf(Tk * dh * 4), d.buf(Tk * dh * 4)
-        sb, pb, ob = d.buf(T * Tk * 4), d.buf(T * Tk * 4), d.buf(T * dh * 4)
-        for b in range(N * heads):
-            cl.enqueue_copy(d.q, qb, qh, src_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, kb, kh, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
-            cl.enqueue_copy(d.q, vb, vh, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
-            self.env.gemm_nt(qb, kb, sb, T, Tk, dh)
-            k['f32_softmax'](d.q, (T * 256,), (256,), sb, pb, np.int32(T), np.int32(Tk),
-                             np.float32(self.scale))
-            self.env.gemm_nn(pb, vb, ob, T, dh, Tk)
-            cl.enqueue_copy(d.q, O, ob, dst_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, S, sb, dst_offset=b * T * Tk * 4, byte_count=T * Tk * 4)
-            cl.enqueue_copy(d.q, P, pb, dst_offset=b * T * Tk * 4, byte_count=T * Tk * 4)
+        S = d.buf(B * T * Tk * 4)
+        P = d.buf(B * T * Tk * 4)
+        O = d.buf(B * T * dh * 4)
+        self.env.gemm_batched('no', 'yes', qh, kh, S, T, Tk, dh, B)      # S = q·kᵀ
+        k['f32_softmax'](d.q, (B * T * 256,), (256,), S, P, np.int32(B * T), np.int32(Tk),
+                         np.float32(self.scale))
+        self.env.gemm_batched('no', 'no', P, vh, O, T, dh, Tk, B)        # O = P·v
         out = d.buf(rows_q * dh * heads * 4)
-        k['f32_merge_heads'](d.q, _grid(N * heads * T * dh), None, O, out,
+        k['f32_merge_heads'](d.q, _grid(B * T * dh), None, O, out,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
         self._attn_states.append(dict(P=P, O=O, qh=qh, kh=kh, vh=vh, Tk=Tk))
         return out
@@ -288,40 +280,29 @@ class Transformer2DF32(object):
         st = self._attn_states.pop()
         P, Tk = st['P'], st['Tk']
         qh_s, kh_s, vh_s = st['qh'], st['kh'], st['vh']
-        dOh = d.buf(N * heads * T * dh * 4)
-        k['f32_split_heads'](d.q, _grid(N * heads * T * dh), None, dO, dOh,
+        B = N * heads
+        dOh = d.buf(B * T * dh * 4)
+        k['f32_split_heads'](d.q, _grid(B * T * dh), None, dO, dOh,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
-        dQh = d.buf(N * heads * T * dh * 4)
-        dKh = d.buf(N * heads * Tk * dh * 4)
-        dVh = d.buf(N * heads * Tk * dh * 4)
-        import pyopencl as cl
-        dob, qb, kb, vb = d.buf(T * dh * 4), d.buf(T * dh * 4), d.buf(Tk * dh * 4), d.buf(Tk * dh * 4)
-        pb, dpb, dsb = d.buf(T * Tk * 4), d.buf(T * Tk * 4), d.buf(T * Tk * 4)
-        dqb, dkb, dvb = d.buf(T * dh * 4), d.buf(Tk * dh * 4), d.buf(Tk * dh * 4)
-        for b in range(N * heads):
-            cl.enqueue_copy(d.q, dob, dOh, src_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, qb, qh_s, src_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, kb, kh_s, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
-            cl.enqueue_copy(d.q, vb, vh_s, src_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
-            cl.enqueue_copy(d.q, pb, P, src_offset=b * T * Tk * 4, byte_count=T * Tk * 4)
-            self.env.gemm_nt(dob, vb, dpb, T, Tk, dh)             # dP
-            self.env.gemm_tn(pb, dob, dvb, Tk, dh, T)             # dV = Pᵀ dO
-            k['f32_softmax_bwd'](d.q, (T * 256,), (256,), pb, dpb, dsb,
-                                 np.int32(T), np.int32(Tk))
-            self.env.gemm_nn(dsb, kb, dqb, T, dh, Tk)             # dQ = dS·k
-            self.env.gemm_tn(dsb, qb, dkb, Tk, dh, T)             # dK = dSᵀ·q
-            k['f32_scale'](d.q, _grid(T * dh), None, dqb, np.float32(self.scale), np.int32(T * dh))
-            k['f32_scale'](d.q, _grid(Tk * dh), None, dkb, np.float32(self.scale), np.int32(Tk * dh))
-            cl.enqueue_copy(d.q, dQh, dqb, dst_offset=b * T * dh * 4, byte_count=T * dh * 4)
-            cl.enqueue_copy(d.q, dKh, dkb, dst_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
-            cl.enqueue_copy(d.q, dVh, dvb, dst_offset=b * Tk * dh * 4, byte_count=Tk * dh * 4)
+        dP = d.buf(B * T * Tk * 4)
+        dVh = d.buf(B * Tk * dh * 4)
+        dS = d.buf(B * T * Tk * 4)
+        dQh = d.buf(B * T * dh * 4)
+        dKh = d.buf(B * Tk * dh * 4)
+        self.env.gemm_batched('no', 'yes', dOh, vh_s, dP, T, Tk, dh, B)   # dP = dO·vᵀ
+        self.env.gemm_batched('yes', 'no', P, dOh, dVh, Tk, dh, T, B)     # dV = Pᵀ·dO
+        # scale 直接烘进 softmax 反向，省掉每头两次 scale
+        k['f32_softmax_bwd_s'](d.q, (B * T * 256,), (256,), P, dP, dS,
+                               np.int32(B * T), np.int32(Tk), np.float32(self.scale))
+        self.env.gemm_batched('no', 'no', dS, kh_s, dQh, T, dh, Tk, B)    # dQ = dS·k
+        self.env.gemm_batched('yes', 'no', dS, qh_s, dKh, Tk, dh, T, B)   # dK = dSᵀ·q
         dq_tok = d.buf(N * T * dh * heads * 4)
         dk_tok = d.buf(N * Tk * dh * heads * 4)
         dv_tok = d.buf(N * Tk * dh * heads * 4)
-        k['f32_merge_heads'](d.q, _grid(N * heads * T * dh), None, dQh, dq_tok,
+        k['f32_merge_heads'](d.q, _grid(B * T * dh), None, dQh, dq_tok,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
-        k['f32_merge_heads'](d.q, _grid(N * heads * Tk * dh), None, dKh, dk_tok,
+        k['f32_merge_heads'](d.q, _grid(B * Tk * dh), None, dKh, dk_tok,
                              np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
-        k['f32_merge_heads'](d.q, _grid(N * heads * Tk * dh), None, dVh, dv_tok,
+        k['f32_merge_heads'](d.q, _grid(B * Tk * dh), None, dVh, dv_tok,
                              np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
         return dq_tok, dk_tok, dv_tok

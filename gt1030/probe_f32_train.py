@@ -22,7 +22,9 @@ from gt1030.sd_fp32_adam import AdamF32
 CKPT = r"D:\models\models\bk-sdm-tiny\unet"
 sd = load_tensors(CKPT + r"\diffusion_pytorch_model.fp16.safetensors")
 STEPS = int(sys.argv[1]) if len(sys.argv) > 1 else 40
-N, H, W, Tk = 2, 8, 8, 77
+N = int(sys.argv[2]) if len(sys.argv) > 2 else 2
+H = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+W, Tk = H, 77
 
 dev = C.DevCtx(arena_mb=3600, name="f32train").activate()
 env = F32(dev)

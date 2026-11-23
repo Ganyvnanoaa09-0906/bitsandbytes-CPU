@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import sys
 
 sys.path.insert(0, r"D:\work\bitsandbytes-CPU")
@@ -340,6 +341,25 @@ __kernel void f32_softmax_bwd(__global const float* p, __global const float* dp,
         ds[(long)r * cols + i] = pv * (dp[(long)r * cols + i] - s);
     }
 }
+__kernel void f32_softmax_bwd_s(__global const float* p, __global const float* dp,
+                                __global float* ds, int rows, int cols, float scale) {
+    int r = get_group_id(0);
+    int lid = get_local_id(0), lsz = get_local_size(0);
+    __local float b1[256];
+    float acc = 0.f;
+    for (int i = lid; i < cols; i += lsz) acc += dp[(long)r * cols + i] * p[(long)r * cols + i];
+    b1[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = lsz >> 1; off > 0; off >>= 1) {
+        if (lid < off) b1[lid] += b1[lid + off];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float s = b1[0];
+    for (int i = lid; i < cols; i += lsz) {
+        float pv = p[(long)r * cols + i];
+        ds[(long)r * cols + i] = scale * pv * (dp[(long)r * cols + i] - s);
+    }
+}
 // ---- head 切分 ----
 __kernel void f32_split_heads(__global const float* x, __global float* y,
                               int N, int T, int heads, int dh) {
@@ -430,13 +450,27 @@ class F32(object):
             'f32_colsum_rows', 'f32_colsum_axis2', 'f32_silu', 'f32_silu_bwd',
             'f32_gn_stats', 'f32_gn_apply', 'f32_gn_bwd', 'f32_ln_stats', 'f32_ln_apply',
             'f32_ln_bwd', 'f32_geglu', 'f32_geglu_bwd', 'f32_softmax', 'f32_softmax_bwd',
-            'f32_split_heads', 'f32_merge_heads', 'f32_cat2', 'f32_split2', 'f32_upsample2',
+            'f32_softmax_bwd_s', 'f32_split_heads', 'f32_merge_heads', 'f32_cat2', 'f32_split2', 'f32_upsample2',
             'f32_downsample2', 'f32_timestep']}
         # Sgemm 的 ctypes 签名（alpha 第 6、beta 第 13）
         ha = list(A.bl.CLBlastHgemm.argtypes)
         ha[6] = ctypes.c_float
         ha[13] = ctypes.c_float
         A.bl.CLBlastSgemm.argtypes = ha
+        # batched 版 23 个参数，显式列出来（按位盲插会错位）
+        u = ctypes.c_ulonglong
+        vp = ha[17]        # 复用单发版里已验证的 queue/event 类型
+        A.bl.CLBlastSgemmStridedBatched.argtypes = [
+            ctypes.c_long, ctypes.c_long, ctypes.c_long,      # layout, transA, transB
+            u, u, u,                                          # m, n, k
+            ctypes.c_float,                                   # alpha
+            ctypes.c_void_p, u, u, u,                         # a, a_off, a_ld, a_stride
+            ctypes.c_void_p, u, u, u,                         # b, b_off, b_ld, b_stride
+            ctypes.c_float,                                   # beta
+            ctypes.c_void_p, u, u, u,                         # c, c_off, c_ld, c_stride
+            u,                                                # batch_count
+            vp, vp,                                           # queue, event
+        ]
 
     # ---- GEMM ----
     def _gemm(self, ta, tb, a, b, c, m, n, k):
@@ -454,6 +488,25 @@ class F32(object):
         rc = A.bl.CLBlastSgemm(*args)
         if rc != 0:
             raise RuntimeError('sgemm rc=%d %dx%dx%d' % (rc, m, n, k))
+
+    def gemm_batched(self, ta, tb, a, b, c, m, n, k, batch):
+        """批量 GEMM：C[i] = op(A[i])·op(B[i])，A/B/C 各连续排布 batch 份。"""
+        cv = lambda buf: ctypes.c_void_p(int(buf.int_ptr))          # noqa: E731
+        a_ld = k if ta == 'no' else m
+        b_ld = n if tb == 'no' else k
+        a_st = (m * k if ta == 'no' else k * m)
+        b_st = (k * n if tb == 'no' else n * k)
+        c_st = m * n
+        args = (A.ROW, A.YES if ta == 'yes' else A.NO, A.YES if tb == 'yes' else A.NO,
+                m, n, k, 1.0,
+                cv(a), 0, a_ld, a_st,
+                cv(b), 0, b_ld, b_st,
+                0.0,
+                cv(c), 0, n, c_st,
+                int(batch), A.QP, None)
+        rc = A.bl.CLBlastSgemmStridedBatched(*args)
+        if rc != 0:
+            raise RuntimeError('sgemm_batched rc=%d %dx%dx%d x%d' % (rc, m, n, k, batch))
 
     def gemm_nn(self, a, b, c, m, n, k):
         """C(m,n) = A(m,k)·B(k,n)"""
