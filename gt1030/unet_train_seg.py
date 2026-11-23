@@ -27,10 +27,12 @@ class UNetSegmentTrain(object):
         rng = np.random.default_rng(seed)
         # conv_in: cin → C（k-major 权重 (KK,Co)）
         w_in = (rng.standard_normal((C, cin, 3, 3)) * 0.1).astype(np.float32)
+        self.w_in_np = w_in
         self.w_in = dev.up(np.ascontiguousarray(
             w_in.transpose(1, 2, 3, 0).reshape(cin * 9, C).astype(np.float16)))
         # conv_out: C → cout(=cin，便于残差比较)
         w_out = (rng.standard_normal((cin, C, 3, 3)) * 0.1).astype(np.float32)
+        self.w_out_np = w_out
         self.w_out = dev.up(np.ascontiguousarray(
             w_out.transpose(1, 2, 3, 0).reshape(C * 9, cin).astype(np.float16)))
         self.dw_in = dev.buf(cin * 9 * C * 2)
@@ -41,11 +43,20 @@ class UNetSegmentTrain(object):
         self.xa = CrossAttn(dev, n, C, ck, H, W, tk)   # 缓冲按真实 batch 分配（改 N 会让 CLBlast 越界）
         # CrossAttn 的 q/k/v/o 与四个 bias 也是裸 buf —— 不初始化就等于输出恒 0
         xr = np.random.default_rng(seed + 7)
-        for buf, shape, sc in ((self.xa.q, (C, C), 0.06), (self.xa.k, (C, ck), 0.06),
-                               (self.xa.v, (C, ck), 0.06), (self.xa.o, (C, C), 0.06)):
-            dev.up_into(buf, (xr.standard_normal(shape) * sc).astype(np.float16))
-        for buf in (self.xa.qb, self.xa.kb, self.xa.vb, self.xa.ob):
-            dev.up_into(buf, (xr.standard_normal(C) * 0.01).astype(np.float16))
+        self.xw = {}
+        for name, shape in (('Wq', (C, C)), ('Wk', (C, ck)), ('Wv', (C, ck)), ('Wo', (C, C))):
+            self.xw[name] = xr.standard_normal(shape).astype(np.float32) * 0.06
+        for i, name in enumerate(('bq', 'bk', 'bv', 'bo')):
+            self.xw[name] = (xr.standard_normal(C) * 0.01).astype(np.float32)
+        xa = self.xa
+        dev.up_into(xa.q, self.xw['Wq'].astype(np.float16))
+        dev.up_into(xa.k, self.xw['Wk'].astype(np.float16))
+        dev.up_into(xa.v, self.xw['Wv'].astype(np.float16))
+        dev.up_into(xa.o, self.xw['Wo'].astype(np.float16))
+        dev.up_into(xa.qb, self.xw['bq'].astype(np.float16))
+        dev.up_into(xa.kb, self.xw['bk'].astype(np.float16))
+        dev.up_into(xa.vb, self.xw['bv'].astype(np.float16))
+        dev.up_into(xa.ob, self.xw['bo'].astype(np.float16))
         for g in (self.rb1, self.rb2):
             pass
 
