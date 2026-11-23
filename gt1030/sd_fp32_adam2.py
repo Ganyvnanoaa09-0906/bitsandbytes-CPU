@@ -34,7 +34,7 @@ __kernel void adam_f32m_halfsv(__global float* w, __global const float* g,
     float si = sqrt(vi);
     m[i] = mi;
     sv[i] = (half)(si < sv_min ? sv_min : si);
-    float upd = lr * (mi / bc1) / (si / bc2 + eps);
+    float upd = lr * (mi / bc1) / (si / sqrt(bc2) + eps);
     w[i] -= upd + lr * wd * w[i];
 }
 

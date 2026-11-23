@@ -25,7 +25,9 @@ unet = UNet2DConditionModel.from_config(cfg).float()
 unet.load_state_dict({k: torch.from_numpy(v.astype(np.float32)) for k, v in sd.items()})
 unet.eval()
 
-N, H, W, Tk = 2, 8, 8, 77
+N = int(sys.argv[1]) if len(sys.argv) > 1 else 2
+H = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+W, Tk = H, 77
 dev = C.DevCtx(arena_mb=3600, name="f32unet").activate()
 env = F32(dev)
 t0 = time.time()
@@ -36,7 +38,7 @@ print("  组装 %.1f s · conv_in %d→%d" % (time.time() - t0, net.Cin, net.C0)
 rng = np.random.default_rng(0)
 x_np = (rng.standard_normal((N, 4, H, W)) * 0.5).astype(np.float32)
 ctx_np = (rng.standard_normal((N, Tk, 768)) * 0.5).astype(np.float32)
-t_np = np.array([10.0, 700.0], np.float32)
+t_np = np.linspace(10.0, 700.0, N).astype(np.float32)
 dy_np = (rng.standard_normal((N, 4, H, W)) * 0.1).astype(np.float32)
 
 x_dev = env.up(x_np)
