@@ -143,6 +143,8 @@ class ResBlockF32(object):
             env.gemm_nn(dres_tok, self.wsc, dxsc_tok, N * H * W, self.Cin, C)
             dxsc = self._tok2nchw(dxsc_tok, self.Cin)
             self.dbsc = env.up(d.down(dres_tok, (N * H * W, C), np.float32).sum(axis=0))
+            # TODO(审计 bug 1)：dbsc 算完没进梯度表 ⇒ 8 个 shortcut bias 永不更新。
+            #   本类没有 self.grads（梯度由 SDUNetF32 统一收集），接线要在 net 侧做。
             dx = d.buf(n_in * 4)
             k['f32_add'](d.q, _grid(n_in), None, dgn1, dxsc, dx, np.int32(n_in))
         return dx, dst

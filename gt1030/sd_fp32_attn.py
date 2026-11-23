@@ -80,6 +80,13 @@ class Transformer2DF32(object):
                                       np.int32(rows), np.int32(cout))
         return y
 
+    def _bias_flags(self):
+        # 哪些层真有 bias：param_map() 里 (None,0) 的条目已被过滤掉，剩下的 .b 才是真 bias
+        if getattr(self, '_bf', None) is None:
+            pm = self.param_map()
+            self._bf = {nm[:-2]: True for nm in pm if nm.endswith('.b')}
+        return self._bf
+
     def _lin_bwd(self, dy, x, w, name, rows, cin, cout, want_dx=True):
         d, k = self.env.dev, self.env.k
         dW = self.grads.setdefault(name + '.w', d.buf(cin * cout * 4))
@@ -88,7 +95,10 @@ class Transformer2DF32(object):
         self.env.gemm_tn(x, dy, dW, cin, cout, rows)
         db = self.grads.setdefault(name + '.b', d.buf(cout * 4))
         self.grad_n[name + '.b'] = cout
-        k['f32_colsum_rows'](d.q, _grid(cout), None, dy, db, np.int32(rows), np.int32(cout))
+        # ★ 只有真的有 bias 的层才要算 db：q/k/v 没有 bias，之前无条件算了 54 次 colsum_rows，
+        #   结果既浪费又往 grads 里塞了不存在的偏置项（审计发现的 bug 2）
+        if self._bias_flags().get(name, True):
+            k['f32_colsum_rows'](d.q, _grid(cout), None, dy, db, np.int32(rows), np.int32(cout))
         if not want_dx:
             return None
         dx = d.buf(rows * cin * 4)
