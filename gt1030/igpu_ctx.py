@@ -144,6 +144,9 @@ class DevCtx(object):
         self._free_lists.setdefault(idx, []).append((off, size))
         self._off -= size
         self._stats["freed"] += size
+        # 已显式归还的缓冲要从会话记录里摘掉，否则 end_session 会二次释放并打 warning
+        if self._session:
+            self._session = [x for x in self._session if x is not b]
         return True
 
     def _try_reuse(self, n, tag=""):
