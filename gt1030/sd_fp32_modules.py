@@ -22,12 +22,13 @@ def conv_bwd(env, dy, x, wT, cols, shape, N, Cin, H, W, Cout, K=3, stride=1, pad
     env.gemm_nn(cols, dy, dwT, KK, Cout, M)                 # dW = cols·dy
     db = d.buf(Cout * 4)
     k['f32_colsum_rows'](d.q, (Cout,), None, dy, db, np.int32(M), np.int32(Cout))
-    dcols = d.buf(M * KK * 4)
+    dcols = d.tmp(M * KK * 4)
     env.gemm_nt(wT, dy, dcols, KK, M, Cout)                 # dcols = wT·dyᵀ
     dx = d.buf(N * Cin * H * W * 4)
     k['f32_col2im'](d.q, (N * Cin * H * W,), None, dcols, dx, np.int32(N), np.int32(Cin),
                     np.int32(H), np.int32(W), np.int32(K), np.int32(OH), np.int32(OW),
                     np.int32(stride), np.int32(pad), np.int32(KK))
+    d.pool_flush()
     return dx, dwT, db
 
 

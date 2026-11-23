@@ -284,11 +284,11 @@ class Transformer2DF32(object):
         dOh = d.buf(B * T * dh * 4)
         k['f32_split_heads'](d.q, _grid(B * T * dh), None, dO, dOh,
                              np.int32(N), np.int32(T), np.int32(heads), np.int32(dh))
-        dP = d.buf(B * T * Tk * 4)
-        dVh = d.buf(B * Tk * dh * 4)
-        dS = d.buf(B * T * Tk * 4)
-        dQh = d.buf(B * T * dh * 4)
-        dKh = d.buf(B * Tk * dh * 4)
+        dP = d.tmp(B * T * Tk * 4)
+        dVh = d.tmp(B * Tk * dh * 4)
+        dS = d.tmp(B * T * Tk * 4)
+        dQh = d.tmp(B * T * dh * 4)
+        dKh = d.tmp(B * Tk * dh * 4)
         self.env.gemm_batched('no', 'yes', dOh, vh_s, dP, T, Tk, dh, B)   # dP = dO·vᵀ
         self.env.gemm_batched('yes', 'no', P, dOh, dVh, Tk, dh, T, B)     # dV = Pᵀ·dO
         # scale 直接烘进 softmax 反向，省掉每头两次 scale
@@ -305,4 +305,5 @@ class Transformer2DF32(object):
                              np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
         k['f32_merge_heads'](d.q, _grid(B * Tk * dh), None, dVh, dv_tok,
                              np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
+        d.pool_flush()          # 这几个缓冲用完就死，收回池子给下一块复用
         return dq_tok, dk_tok, dv_tok

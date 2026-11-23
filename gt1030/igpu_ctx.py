@@ -72,6 +72,8 @@ class DevCtx(object):
         self._chunk_off = 0       # 当前块内偏移
         self._chunk_idx = -1
         self._off = 0             # **活跃**字节（release 会减）
+        self._pool = {}
+        self._tmp_live = set()
         self._peak = 0            # 历史峰值
         self._n = 0
         self._free_lists = {}     # chunk_idx -> [(offset, size), ...]  显式释放的空闲块
@@ -170,6 +172,28 @@ class DevCtx(object):
         if self._session is not None:
             self._session.append(b)
         return b
+
+    # ---- 步内小对象池：反向里那些"用完就死"的临时缓冲，按尺寸回收复用 ----
+    def tmp(self, nbytes):
+        key = int(nbytes)
+        lst = self._pool.get(key)
+        if lst:
+            b = lst.pop()
+            self._tmp_live.add(b)
+            return b
+        b = self.buf(nbytes)
+        self._tmp_live.add(b)
+        return b
+
+    def pool_flush(self):
+        """把本作用域借出的 tmp 收回池子（让下一层复用同一块区域）。"""
+        for b in self._tmp_live:
+            key = self._map.get(b, (0, 0, 0, ''))[2]
+            self._pool.setdefault(key, []).append(b)
+        self._tmp_live.clear()
+
+    def pool_stats(self):
+        return sum(len(v) for v in self._pool.values()), sum(k * len(v) for k, v in self._pool.items())
 
     def buf(self, nbytes, tag=""):
         n = (int(nbytes) + ALIGN - 1) // ALIGN * ALIGN
