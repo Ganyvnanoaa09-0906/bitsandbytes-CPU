@@ -67,7 +67,7 @@ t_np = np.repeat(np.array([500.0], np.float32), N)
 def loss_of(target_np):
     y = net.forward(x, ctx, t_np)
     dev.q.finish()
-    y_np = env.down(y, (N, 4, H, H))
+    y_np = dev.down(y, (N, 4, H, H), np.float32)
     d = y_np - target_np
     return float((d ** 2).mean()), d
 

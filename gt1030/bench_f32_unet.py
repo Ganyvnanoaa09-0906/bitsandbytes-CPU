@@ -58,7 +58,7 @@ for it in range(STEPS + 1):
     t1 = time.perf_counter()
     y = net.forward(x, ctx, t_np)
     dev.q.finish()
-    y_np = env.down(y, (N, 4, H, H))
+    y_np = dev.down(y, (N, 4, H, H), np.float32)
     diff = y_np - y_star
     loss = float((diff ** 2).mean())
     dy = env.up((2.0 * diff / diff.size).astype(np.float32))
