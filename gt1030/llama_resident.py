@@ -110,6 +110,23 @@ __kernel void rope_bwd(__global float* DX, __global const float* cosT, __global 
     DX[base + hk] = d0 * c + d1 * s;
     DX[base + hk + hd2] = -d0 * s + d1 * c;
 }
+__kernel void split_q_gqa(__global const float* qkv, __global float* Q,
+                          int T, int HD, int DH, int NH, int NQKV) {
+    int i = get_global_id(0);
+    if (i >= T * HD) return;
+    int n = get_global_id(1), dd = i % HD, t = (i / HD) % T, b = n / NH, h = n % NH, m = b * T + t;
+    Q[(n * T + t) * HD + dd] = qkv[m * NQKV + h * HD + dd];
+}
+__kernel void split_kv_gqa(__global const float* qkv, __global float* K, __global float* V,
+                           int T, int HD, int DH, int NKV, int NQKV) {
+    int i = get_global_id(0);
+    if (i >= T * HD) return;
+    int n = get_global_id(1), dd = i % HD, t = (i / HD) % T, b = n / NKV, h = n % NKV, m = b * T + t;
+    int src = m * NQKV + DH + h * HD + dd;
+    int dst = (n * T + t) * HD + dd;
+    K[dst] = qkv[src];
+    V[dst] = qkv[src + NKV * HD];
+}
 __kernel void split_qkv(__global const float* qkv, __global float* Q, __global float* K,
                         __global float* V, int T, int HD, int DH, int NH) {
     int i = get_global_id(0);
@@ -255,7 +272,7 @@ __kernel void embed_gather(__global const float* emb, __global const int* ids,
 }
 """
 prog = cl.Program(ctx, KERNELS).build(options=['-cl-mad-enable', '-cl-fast-relaxed-math'])
-KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'merge_o', 'split_dout',
+KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'split_q_gqa', 'split_kv_gqa', 'merge_o', 'split_dout',
       'merge_dqkv', 'softmax_causal', 'softmax_bwd_causal', 'silu_gate', 'silu_bwd', 'resid_add',
       'rms_bwd', 'adamw_f32', 'embed_gather')
 K = {n: cl.Kernel(prog, n) for n in KN}
@@ -354,8 +371,10 @@ class Engine:
         self.NL = limit_layers or tc['num_hidden_layers']
         self.NH = tc['num_attention_heads']
         self.NKV = tc.get('num_key_value_heads', self.NH)
+        self.G = max(1, self.NH // self.NKV)
         self.HD = tc.get('head_dim') or (self.DH // self.NH)
         self.EPS = tc.get('rms_norm_eps', 1e-6)
+        self.NQKV = self.DH + 2 * self.NKV * self.HD
         self.THETA = tc.get('rope_theta', 10000.0)
         self.VOCAB = tc['vocab_size']
         self.B, self.T = 1, tokens
@@ -444,7 +463,7 @@ class Engine:
         self.acts = []
         for _ in range(self.NL):
             self.acts.append(dict(
-                h=buf(M * DH * 4), r=buf(M * 4), qkv=buf(M * 3 * DH * 4),
+                h=buf(M * DH * 4), r=buf(M * 4), qkv=buf(M * self.NQKV * 4),
                 Q=buf(BH * T * HD * 4), K=buf(BH * T * HD * 4), V=buf(BH * T * HD * 4),
                 S=buf(BH * T * T * 4), P=buf(BH * T * T * 4), o_tok=buf(M * DH * 4),
                 x1=buf(M * DH * 4), h2=buf(M * DH * 4), r2=buf(M * 4),
@@ -456,7 +475,7 @@ class Engine:
         self.sc = dict(
             dattn=buf(M * DH * 4), dO_tok=buf(M * DH * 4), dO=buf(BH * T * HD * 4),
             dP=buf(BH * T * T * 4), dS=buf(BH * T * T * 4), dQ=buf(BH * T * HD * 4),
-            dK=buf(BH * T * HD * 4), dV=buf(BH * T * HD * 4), dqkv=buf(M * 3 * DH * 4),
+            dK=buf(BH * T * HD * 4), dV=buf(BH * T * HD * 4), dqkv=buf(M * self.NQKV * 4),
             dh=buf(M * DH * 4), dg=buf(M * FF * 4), da=buf(M * FF * 4), db=buf(M * FF * 4),
             dh2=buf(M * DH * 4), dmlp=buf(M * DH * 4), tmp=buf(M * DH * 4),
             rms_s=buf(M * 4), dx=buf(M * DH * 4))
@@ -476,7 +495,7 @@ class Engine:
 
     def _lora(self, seed):
         DH, FF, V = self.DH, self.FF, self.VOCAB
-        specs = [('qkv', DH, 3 * DH), ('o', DH, DH), ('gate', DH, FF), ('up', DH, FF), ('down', FF, DH)]
+        specs = [('qkv', DH, self.NQKV), ('o', DH, DH), ('gate', DH, FF), ('up', DH, FF), ('down', FF, DH)]
         self.lora = []
         for li in range(self.NL):
             self.lora.append({name: Lora(self.r, i, o, seed + li * 10 + k, self.scale)
@@ -517,19 +536,47 @@ class Engine:
         DH, FF, T, HD, BH, M = self.DH, self.FF, self.T, self.HD, self.BH, self.M
         lay, a = self.layers[li], self.acts[li]
         self.rms(x_in, lay['n1'], a['r'], a['h'])
-        sgemm(a['h'], lay['wqkv'], a['qkv'], M, 3 * DH, DH)
-        self.lora_fwd(a['h'], self.lora[li]['qkv'], a['qkv'], M, DH, 3 * DH)
-        K['split_qkv'](queue, (T * HD, BH), (128, 1), a['qkv'], a['Q'], a['K'], a['V'],
-                       np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
-        K['rope_fwd'](queue, (BH * T * HD // 2,), (256,), a['Q'], self.cos, self.sin,
-                      np.int32(BH), np.int32(T), np.int32(HD))
-        K['rope_fwd'](queue, (BH * T * HD // 2,), (256,), a['K'], self.cos, self.sin,
-                      np.int32(BH), np.int32(T), np.int32(HD))
-        sgemm_batched(a['Q'], a['K'], a['S'], T, T, HD, BH, tb=True,
-                      a_stride=T * HD, b_stride=T * HD, c_stride=T * T)
-        K['softmax_causal'](queue, (T * 256, BH), (256, 1), a['S'], a['P'], np.int32(T), np.float32(self.attn_scale))
-        sgemm_batched(a['P'], a['V'], self.tmpbh, T, HD, T, BH,
-                      a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+        NQKV = self.NQKV
+        sgemm(a['h'], lay['wqkv'], a['qkv'], M, NQKV, DH)
+        self.lora_fwd(a['h'], self.lora[li]['qkv'], a['qkv'], M, DH, NQKV)
+        if self.G == 1:
+            K['split_qkv'](queue, (T * HD, BH), (128, 1), a['qkv'], a['Q'], a['K'], a['V'],
+                           np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
+            K['rope_fwd'](queue, (BH * T * HD // 2,), (256,), a['Q'], self.cos, self.sin,
+                          np.int32(BH), np.int32(T), np.int32(HD))
+            K['rope_fwd'](queue, (BH * T * HD // 2,), (256,), a['K'], self.cos, self.sin,
+                          np.int32(BH), np.int32(T), np.int32(HD))
+            sgemm_batched(a['Q'], a['K'], a['S'], T, T, HD, BH, tb=True,
+                          a_stride=T * HD, b_stride=T * HD, c_stride=T * T)
+            K['softmax_causal'](queue, (T * 256, BH), (256, 1), a['S'], a['P'], np.int32(T),
+                                np.float32(self.attn_scale))
+            sgemm_batched(a['P'], a['V'], self.tmpbh, T, HD, T, BH,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+        else:
+            # ---- GQA：Q 按 NH、K/V 按 NKV 切；注意力逐 head 计算，K/V 按 h//G 取 ----
+            BHK = self.B * self.NKV
+            K['split_q_gqa'](queue, (T * HD, BH), (128, 1), a['qkv'], a['Q'],
+                             np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH), np.int32(NQKV))
+            K['split_kv_gqa'](queue, (T * HD, BHK), (128, 1), a['qkv'], a['K'], a['V'],
+                              np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NKV), np.int32(NQKV))
+            K['rope_fwd'](queue, (BH * T * HD // 2,), (256,), a['Q'], self.cos, self.sin,
+                          np.int32(BH), np.int32(T), np.int32(HD))
+            K['rope_fwd'](queue, (BHK * T * HD // 2,), (256,), a['K'], self.cos, self.sin,
+                          np.int32(BHK), np.int32(T), np.int32(HD))
+            for b in range(self.B):
+                for h in range(self.NH):
+                    kv = b * self.NKV + (h // self.G)
+                    qh = b * self.NH + h
+                    Qs = a['Q'].get_sub_region(qh * T * HD * 4, T * HD * 4)
+                    Ks = a['K'].get_sub_region(kv * T * HD * 4, T * HD * 4)
+                    Vs = a['V'].get_sub_region(kv * T * HD * 4, T * HD * 4)
+                    Ss = a['S'].get_sub_region(qh * T * T * 4, T * T * 4)
+                    Ps = a['P'].get_sub_region(qh * T * T * 4, T * T * 4)
+                    Os = self.tmpbh.get_sub_region(qh * T * HD * 4, T * HD * 4)
+                    sgemm(Qs, Ks, Ss, T, T, HD, tb=True)
+                    K['softmax_causal'](queue, (T * 256, 1), (256, 1), Ss, Ps, np.int32(T),
+                                        np.float32(self.attn_scale))
+                    sgemm(Ps, Vs, Os, T, HD, T)
         K['merge_o'](queue, (T * HD, BH), (128, 1), self.tmpbh, a['o_tok'],
                      np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
         sgemm(a['o_tok'], lay['wo'], self.tmp1, M, DH, DH)
@@ -593,8 +640,8 @@ class Engine:
                       np.int32(BH), np.int32(T), np.int32(HD))
         K['merge_dqkv'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dV'], s['dqkv'],
                         np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
-        sgemm(s['dqkv'], lay['wqkv'], s['dh'], M, DH, 3 * DH, tb=True)            # dh = dqkv wqkv^T
-        self.lora_bwd(a['h'], lo['qkv'], s['dqkv'], M, DH, 3 * DH, s['dh'])       # + qkv adapter dx
+        sgemm(s['dqkv'], lay['wqkv'], s['dh'], M, DH, self.NQKV, tb=True)         # dh = dqkv wqkv^T
+        self.lora_bwd(a['h'], lo['qkv'], s['dqkv'], M, DH, self.NQKV, s['dh'])    # + qkv adapter dx
         K['rms_bwd'](queue, (M * 64,), (64,), self.xb[li], s['dh'], lay['n1'], a['r'], s['rms_s'],
                      s['tmp'], np.int32(M), np.int32(DH))
         K['resid_add'](queue, (M * DH,), (256,), s['dattn'], s['tmp'], dx_in, np.int32(M * DH), np.float32(1.0))
@@ -707,9 +754,11 @@ def main() -> int:
         qkv = qkv + (h @ torch.from_numpy(lo.Ah).T) @ torch.from_numpy(lo.Bh).T
         T, HD, NH = eng.T, eng.HD, eng.NH
         D = eng.DH
+        NKV, G = eng.NKV, eng.G
+        kvd = NKV * HD
         q = qkv[:, :D].reshape(T, NH, HD).transpose(0, 1)
-        k = qkv[:, D:2 * D].reshape(T, NH, HD).transpose(0, 1)
-        v = qkv[:, 2 * D:].reshape(T, NH, HD).transpose(0, 1)
+        k = qkv[:, D:D + kvd].reshape(T, NKV, HD).transpose(0, 1)
+        v = qkv[:, D + kvd:D + 2 * kvd].reshape(T, NKV, HD).transpose(0, 1)
         hd2 = HD // 2
         inv = 1.0 / (eng.THETA ** (np.arange(0, HD, 2, dtype=np.float64) / HD))
         ang = torch.from_numpy(np.arange(T, dtype=np.float64)[:, None] * inv[None, :])
@@ -718,6 +767,9 @@ def main() -> int:
             x0, x1 = tens[..., :hd2], tens[..., hd2:]
             return torch.cat([x0 * c[None] - x1 * s[None], x0 * s[None] + x1 * c[None]], dim=-1)
         qr, kr = rope(q), rope(k)
+        if G > 1:                      # GQA：每个 kv head 服务 G 个 query head
+            kr = kr.repeat_interleave(G, dim=0)
+            v = v.repeat_interleave(G, dim=0)
         sm = (qr @ kr.transpose(-1, -2)) * (1.0 / math.sqrt(HD))
         mask = torch.tril(torch.ones(T, T, dtype=torch.bool))
         sm = sm.masked_fill(~mask, float('-inf'))
