@@ -382,7 +382,7 @@ class Lora:
 
 class Engine:
     def __init__(self, model_dir, tokens, r=8, scale=2.0, limit_layers=None, seed=0,
-                 keep_host=False, use_half=False):
+                 keep_host=False, use_half=False, batch=1):
         c = json.load(open(model_dir + '/config.json', encoding='utf-8'))
         tc = c.get('text_config', c)
         self.DH = tc['hidden_size']
@@ -396,7 +396,7 @@ class Engine:
         self.NQKV = self.DH + 2 * self.NKV * self.HD
         self.THETA = tc.get('rope_theta', 10000.0)
         self.VOCAB = tc['vocab_size']
-        self.B, self.T = 1, tokens
+        self.B, self.T = int(batch), tokens
         self.M = self.B * tokens
         self.BH = self.B * self.NH
         self.r = r
