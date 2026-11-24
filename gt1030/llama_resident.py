@@ -445,8 +445,7 @@ class Engine:
                 for nm in ('wqkv', 'wo', 'wg', 'wu', 'wd'):
                     n = int(lay[nm].size // 4)
                     lay[nm] = self.hl.store('l%d.%s' % (i, nm), lay[nm], n)
-            n_lm = int(self.wlmT.size // 4)
-            self.wlmT = self.hl.store('lmT', self.wlmT, n_lm)
+            # lm_head 保持 fp32：它每步只用一次，转 half 反而要再开 1.24 GB 暂存，峰值更高
             print('  [fp16] 权重已转 half 存储：省 %.0f MB（%.0f -> %.0f MB）'
                   % (self.hl.saved_bytes() / 1e6, self.hl._fp32_bytes / 1e6,
                      self.hl.bytes() / 1e6), flush=True)
@@ -457,13 +456,10 @@ class Engine:
         """返回第 li 层的 fp32 权重视图（仅在 use_half 时才有意义）。
 
         做法：half -> 5 块**跨层复用**的 fp32 scratch（峰值 ≈ 一层权重的 fp32 大小，约 177 MB），
-        所以显存里只常驻 half 版本。调用方把 `lay['wqkv']` 换成 `self._w(li)['wqkv']` 即可。
+        所以显存里只常驻 half 版本。调用方把 `W['wqkv']` 换成 `self._w(li)['wqkv']` 即可。
         """
         if not self.use_half:
             return self.layers[li]
-        got = self._wcache.get(li)
-        if got is not None:
-            return got
         d = self.hl.dev
         out = {}
         for nm in ('wqkv', 'wo', 'wg', 'wu', 'wd'):
@@ -554,9 +550,10 @@ class Engine:
     def forward_layer(self, li, x_in, x_out):
         DH, FF, T, HD, BH, M = self.DH, self.FF, self.T, self.HD, self.BH, self.M
         lay, a = self.layers[li], self.acts[li]
+        W = self._w(li) if self.use_half else lay
         self.rms(x_in, lay['n1'], a['r'], a['h'])
         NQKV = self.NQKV
-        sgemm(a['h'], lay['wqkv'], a['qkv'], M, NQKV, DH)
+        sgemm(a['h'], W['wqkv'], a['qkv'], M, NQKV, DH)
         self.lora_fwd(a['h'], self.lora[li]['qkv'], a['qkv'], M, DH, NQKV)
         if self.G == 1:
             K['split_qkv'](queue, (T * HD, BH), (128, 1), a['qkv'], a['Q'], a['K'], a['V'],
@@ -598,16 +595,16 @@ class Engine:
                     sgemm(Ps, Vs, Os, T, HD, T)
         K['merge_o'](queue, (T * HD, BH), (128, 1), self.tmpbh, a['o_tok'],
                      np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
-        sgemm(a['o_tok'], lay['wo'], self.tmp1, M, DH, DH)
+        sgemm(a['o_tok'], W['wo'], self.tmp1, M, DH, DH)
         self.lora_fwd(a['o_tok'], self.lora[li]['o'], self.tmp1, M, DH, DH)
         K['resid_add'](queue, (M * DH,), (256,), x_in, self.tmp1, a['x1'], np.int32(M * DH), np.float32(1.0))
         self.rms(a['x1'], lay['n2'], a['r2'], a['h2'])
-        sgemm(a['h2'], lay['wg'], a['a'], M, FF, DH)
-        sgemm(a['h2'], lay['wu'], a['b'], M, FF, DH)
+        sgemm(a['h2'], W['wg'], a['a'], M, FF, DH)
+        sgemm(a['h2'], W['wu'], a['b'], M, FF, DH)
         self.lora_fwd(a['h2'], self.lora[li]['gate'], a['a'], M, DH, FF)
         self.lora_fwd(a['h2'], self.lora[li]['up'], a['b'], M, DH, FF)
         K['silu_gate'](queue, (M * FF,), (256,), a['a'], a['b'], a['g'], np.int32(M * FF))
-        sgemm(a['g'], lay['wd'], self.tmp1, M, DH, FF)
+        sgemm(a['g'], W['wd'], self.tmp1, M, DH, FF)
         self.lora_fwd(a['g'], self.lora[li]['down'], self.tmp1, M, FF, DH)
         K['resid_add'](queue, (M * DH,), (256,), a['x1'], self.tmp1, x_out, np.int32(M * DH), np.float32(1.0))
 
@@ -626,20 +623,21 @@ class Engine:
     def backward_layer(self, li, dx_out, dx_in):
         DH, FF, T, HD, BH, M = self.DH, self.FF, self.T, self.HD, self.BH, self.M
         lay, a, s = self.layers[li], self.acts[li], self.sc
+        W = self._w(li) if self.use_half else lay
         lo = self.lora[li]
         # ---------------- SwiGLU MLP ----------------
-        sgemm(dx_out, lay['wd'], s['dg'], M, FF, DH, tb=True)                     # dg = dy wd^T
+        sgemm(dx_out, W['wd'], s['dg'], M, FF, DH, tb=True)                     # dg = dy wd^T
         self.lora_bwd(a['g'], lo['down'], dx_out, M, FF, DH, s['dg'])             # + down adapter dx
         K['silu_bwd'](queue, (M * FF,), (256,), a['a'], a['b'], s['dg'], s['da'], s['db'], np.int32(M * FF))
-        sgemm(s['da'], lay['wg'], s['dh2'], M, DH, FF, tb=True)                   # dh2 = da wg^T
-        sgemm(s['db'], lay['wu'], s['dh2'], M, DH, FF, tb=True, beta=1.0)         #    += db wu^T
+        sgemm(s['da'], W['wg'], s['dh2'], M, DH, FF, tb=True)                   # dh2 = da wg^T
+        sgemm(s['db'], W['wu'], s['dh2'], M, DH, FF, tb=True, beta=1.0)         #    += db wu^T
         self.lora_bwd(a['h2'], lo['gate'], s['da'], M, DH, FF, s['dh2'])          # + gate adapter dx
         self.lora_bwd(a['h2'], lo['up'], s['db'], M, DH, FF, s['dh2'])            # + up adapter dx
         K['rms_bwd'](queue, (M * 64,), (64,), a['x1'], s['dh2'], lay['n2'], a['r2'], s['rms_s'], s['dmlp'],
                      np.int32(M), np.int32(DH))
         K['resid_add'](queue, (M * DH,), (256,), dx_out, s['dmlp'], s['dattn'], np.int32(M * DH), np.float32(1.0))
         # ---------------- attention ----------------
-        sgemm(s['dattn'], lay['wo'], s['dO_tok'], M, DH, DH, tb=True)             # dO_tok = dattn wo^T
+        sgemm(s['dattn'], W['wo'], s['dO_tok'], M, DH, DH, tb=True)             # dO_tok = dattn wo^T
         self.lora_bwd(a['o_tok'], lo['o'], s['dattn'], M, DH, DH, s['dO_tok'])    # + o adapter dx
         K['split_dout'](queue, (T * HD, BH), (128, 1), s['dO_tok'], s['dO'],
                         np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
@@ -695,7 +693,7 @@ class Engine:
             K['merge_dqkv_gqa'](queue, (T * HD, BHK), (128, 1), s['dQ'], s['dK'], s['dqkv'],
                                 np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH),
                                 np.int32(self.NKV), np.int32(self.NQKV), np.int32(1))
-        sgemm(s['dqkv'], lay['wqkv'], s['dh'], M, DH, self.NQKV, tb=True)         # dh = dqkv wqkv^T
+        sgemm(s['dqkv'], W['wqkv'], s['dh'], M, DH, self.NQKV, tb=True)         # dh = dqkv wqkv^T
         self.lora_bwd(a['h'], lo['qkv'], s['dqkv'], M, DH, self.NQKV, s['dh'])    # + qkv adapter dx
         K['rms_bwd'](queue, (M * 64,), (64,), self.xb[li], s['dh'], lay['n1'], a['r'], s['rms_s'],
                      s['tmp'], np.int32(M), np.int32(DH))
