@@ -53,16 +53,19 @@ dVe = LR.down(s['dV'], (BH * T * HD,)).reshape(BH, T, HD)[:NKV]
 
 # torch 重算（同一份 P 与 dO）
 Pt, dOt, Qt, Kt, Vt = map(torch.from_numpy, (P, dO, Q, K, V))
-dS = Pt * (dOt @ Vt.repeat_interleave(G_, 0).transpose(1, 2))     # dP 用重复后的 V
-row = (dS * Pt).sum(-1, keepdim=True)
-dS = (dS - Pt * row) * eng.attn_scale   # 引擎在 softmax 内部施加 scale，反向要乘回来                                                # softmax 反向
+dP_all = dOt @ Vt.repeat_interleave(G_, 0).transpose(1, 2)        # dP = dO·Vᵀ（按行）
+row = (Pt * dP_all).sum(-1, keepdim=True)                          # 逐行 Σ_j P_j·dP_j
+dS = (Pt * (dP_all - row)) * eng.attn_scale                        # softmax 反向 + 引擎内部的 scale                                                # softmax 反向
 dQ = dS @ Kt.repeat_interleave(G_, 0)
 dV = (Pt.transpose(1, 2) @ dOt).reshape(NKV, G_, T, HD).sum(1)
 dK = torch.zeros(LR.NKV if hasattr(LR, 'NKV') else NKV, T, HD) if False else None
+dSg = dS.reshape(-1, G_, T, T)                 # dK_fix_v2
 dK_acc = torch.zeros(NKV, T, HD)
-dSg = dS.reshape(-1, G_, T, T)
+Qg = Qt.reshape(NKV, G_, T, HD)
 for j in range(NKV):
-    dK_acc[j] = dSg[j].transpose(1, 2).reshape(T, G_ * T) @ Qt.reshape(NKV, G_, T, HD)[j].reshape(G_ * T, HD)
+    for g_ in range(G_):
+        dK_acc[j] += dSg[j][g_].transpose(0, 1) @ Qg[j][g_]
+ref_single = dSg[0][0].transpose(0, 1) @ Qg[0][0]
 
 hd2 = HD // 2
 _inv = 1.0 / (eng.THETA ** (np.arange(0, HD, 2, dtype=np.float64) / HD))
@@ -71,7 +74,6 @@ _ct, _st = torch.cos(_ang).float(), torch.sin(_ang).float()
 
 
 def rope_bwd_t(x):
-    """引擎在比对前对 dQ/dK 做了 rope_bwd，这里对 torch 侧施加同样变换。"""
     x0, x1 = x[..., :hd2], x[..., hd2:]
     return torch.cat([x0 * _ct + x1 * _st, -x0 * _st + x1 * _ct], dim=-1)
 
@@ -90,6 +92,11 @@ if _mask.any():
           % (float(_ratio.median()), float(_ratio.mean()), float(_ratio.std())))
 print("  dS rel %.3e" % rel(torch.from_numpy(dSe), dS))
 print("  dQ rel %.3e" % rel(torch.from_numpy(dQe), rope_bwd_t(dQ)))
+# 分化：kv=0 组的 dK 是"两个 head 累加"还是"只有第一个 head"？
+ref_single = dSg[0].transpose(1, 2).reshape(T, G_ * T) @ Qt.reshape(NKV, G_, T, HD)[0].reshape(G_ * T, HD)
+print("  dK[0] vs 组累加   rel %.3e" % rel(torch.from_numpy(dKe[0]), rope_bwd_t(dK_acc[0])))
+print("  dK[0] vs 单 head  rel %.3e" % rel(torch.from_numpy(dKe[0]), rope_bwd_t(ref_single)))
+print("  dK[0] vs 单 head*2 rel %.3e" % rel(torch.from_numpy(dKe[0]), rope_bwd_t(ref_single) * 2))
 print("  dK rel %.3e" % rel(torch.from_numpy(dKe), rope_bwd_t(dK_acc)))
 print("  dV rel %.3e" % rel(torch.from_numpy(dVe), dV))
 print("  ⇒ %s" % ("PASS" if max(rel(torch.from_numpy(dQe), rope_bwd_t(dQ)), rel(torch.from_numpy(dKe), rope_bwd_t(dK_acc)),
