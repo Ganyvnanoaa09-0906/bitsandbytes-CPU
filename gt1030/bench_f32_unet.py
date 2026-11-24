@@ -36,11 +36,11 @@ t0 = time.time()
 net = SDUNetF32(env, sd, N, H, H)
 ADAM = sys.argv[5] if len(sys.argv) > 5 else 'half'
 if ADAM == 'half':
-    opt = AdamF32HalfMV(dev, net.param_list(), lr=3e-4)
+    opt = AdamF32HalfMV(dev, net.param_list(), lr=3e-5)
 elif ADAM == 'halfv':
-    opt = AdamF32MfullVhalf(dev, net.param_list(), lr=3e-4)
+    opt = AdamF32MfullVhalf(dev, net.param_list(), lr=3e-5)
 else:
-    opt = AdamF32Full(dev, net.param_list(), lr=3e-4)
+    opt = AdamF32Full(dev, net.param_list(), lr=3e-5)
 print("  配置 N=%d H=%d · 组装 %.1f s · %d 张量 · Adam 状态 %.0f MB"
       % (N, H, time.time() - t0, len(opt.params), opt.state_bytes() / 1e6), flush=True)
 

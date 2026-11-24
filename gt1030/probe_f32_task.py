@@ -54,7 +54,7 @@ sd = load_tensors(r"D:\models\models\bk-sdm-tiny\unet\diffusion_pytorch_model.fp
 dev = C.DevCtx(arena_mb=7000, name="task").activate()
 env = F32(dev)
 net = SDUNetF32(env, sd, N, H, H)
-opt = Adam(dev, net.param_list(), lr=3e-4)
+opt = Adam(dev, net.param_list(), lr=3e-5)
 print("  任务：结构化图案族（4 训 / 4 验证）· N=%d H=%d · %d 步" % (N, H, STEPS), flush=True)
 
 e_rng = np.random.default_rng(1)
