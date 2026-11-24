@@ -261,6 +261,29 @@ KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'merge_o', 
 K = {n: cl.Kernel(prog, n) for n in KN}
 
 
+
+class _CtxAdapter(object):
+    """把本文件的模块级 ctx/queue/buf 适配成 HalfStore 需要的最小接口。"""
+
+    ctx = ctx
+
+    @staticmethod
+    def q():
+        return None
+
+    def __init__(self):
+        self.q = queue
+
+    def buf(self, n):
+        return cl.Buffer(ctx, mf.READ_WRITE, int(n))
+
+    def release(self, b):
+        try:
+            b.release()
+        except Exception:
+            pass
+
+
 def buf(n):
     return cl.Buffer(ctx, mf.READ_WRITE, n)
 
@@ -322,7 +345,8 @@ class Lora:
 
 
 class Engine:
-    def __init__(self, model_dir, tokens, r=8, scale=2.0, limit_layers=None, seed=0, keep_host=False):
+    def __init__(self, model_dir, tokens, r=8, scale=2.0, limit_layers=None, seed=0,
+                 keep_host=False, use_half=False):
         c = json.load(open(model_dir + '/config.json', encoding='utf-8'))
         tc = c.get('text_config', c)
         self.DH = tc['hidden_size']
@@ -370,7 +394,48 @@ class Engine:
         self.embed = state['model.embed_tokens.weight'].float().numpy()
         del state
         self._alloc()
+        # ---- fp16 权重存储（§7.122 / A.17.72；默认关闭）----
+        # 省的是"权重常驻"的 50%：4.85 GB -> 2.4 GB。存取见 gt1030/llama_halfstore.py。
+        # 打开后调用方必须改成 `self._w[i][name]`（见 _w 的说明），否则仍在用 half 缓冲。
+        self.use_half = bool(use_half)
+        self.hl = None
+        self._wcache = {}
+        if self.use_half:
+            from gt1030.llama_halfstore import HalfStore
+            self.hl = HalfStore(_CtxAdapter())
+            for i, lay in enumerate(self.layers):
+                for nm in ('wqkv', 'wo', 'wg', 'wu', 'wd'):
+                    n = int(lay[nm].size // 4)
+                    lay[nm] = self.hl.store('l%d.%s' % (i, nm), lay[nm], n)
+            n_lm = int(self.wlmT.size // 4)
+            self.wlmT = self.hl.store('lmT', self.wlmT, n_lm)
+            print('  [fp16] 权重已转 half 存储：省 %.0f MB（%.0f -> %.0f MB）'
+                  % (self.hl.saved_bytes() / 1e6, self.hl._fp32_bytes / 1e6,
+                     self.hl.bytes() / 1e6), flush=True)
         self._lora(seed)
+
+
+    def _w(self, li):
+        """返回第 li 层的 fp32 权重视图（仅在 use_half 时才有意义）。
+
+        做法：half -> 5 块**跨层复用**的 fp32 scratch（峰值 ≈ 一层权重的 fp32 大小，约 177 MB），
+        所以显存里只常驻 half 版本。调用方把 `lay['wqkv']` 换成 `self._w(li)['wqkv']` 即可。
+        """
+        if not self.use_half:
+            return self.layers[li]
+        got = self._wcache.get(li)
+        if got is not None:
+            return got
+        d = self.hl.dev
+        out = {}
+        for nm in ('wqkv', 'wo', 'wg', 'wu', 'wd'):
+            n = int(self.hl._h['l%d.%s' % (li, nm)][1])
+            sc = self._wcache.setdefault(('sc', nm), d.buf(n * 4))
+            self.hl.h2f(d.q, ((n + 255) // 256 * 256,), None,
+                        self.hl._h['l%d.%s' % (li, nm)][0], sc, np.int32(n))
+            out[nm] = sc
+        self._wcache[li] = out
+        return out
 
     def _alloc(self):
         M, T, DH, HD, FF, V = self.M, self.T, self.DH, self.HD, self.FF, self.VOCAB
