@@ -175,21 +175,19 @@ class DevCtx(object):
 
     # ---- 步内小对象池：反向里那些"用完就死"的临时缓冲，按尺寸回收复用 ----
     def tmp(self, nbytes):
-        key = int(nbytes)
-        lst = self._pool.get(key)
-        if lst:
-            b = lst.pop()
-            self._tmp_live.add(b)
-            return b
+        """⚠ 已禁用：跨 session 复用会别名（A.17.68）。
+
+        原实现在 pool_flush() 之后把缓冲放回池，但 `end_session()` 仍然会回收它们；
+        下一轮 `tmp()` 就可能发回一块**已经被回收、已被别人占用**的区域 ⇒ 静默写坏数据。
+        实测后果：同一配置 30 步末验证 0.13280（池开）vs **0.10878（池关）**，差 18%。
+        现在一律走 `buf()`，保留本方法只为兼容调用点。
+        """
         b = self.buf(nbytes)
         self._tmp_live.add(b)
         return b
 
     def pool_flush(self):
-        """把本作用域借出的 tmp 收回池子（让下一层复用同一块区域）。"""
-        for b in self._tmp_live:
-            key = self._map.get(b, (0, 0, 0, ''))[2]
-            self._pool.setdefault(key, []).append(b)
+        """⚠ 已禁用（见 tmp 的说明）：不再把缓冲放回池，避免跨 session 别名。"""
         self._tmp_live.clear()
 
     def pool_stats(self):

@@ -5,7 +5,8 @@
   * Robbins–Monro：lr_k ∝ 1/√k 渐近最优；常数 lr 会停在噪声球里震荡。
   * Nesterov/重球：改善病态振荡，对噪声主导问题无效（本实验顺带给反例）。
 
-用法：python probe_polyak.py <const|ema|isqrt|cos> [steps] [lr]
+用法：python probe_polyak.py <const|ema|isqrt|cos|dummy> [steps] [lr]
+  dummy：只分配影子缓冲、但**不更新**（分离"分配顺序"与"ema 内核"两个变量）
 """
 from __future__ import annotations
 
@@ -129,7 +130,7 @@ for it in range(STEPS + 1):
     dev.q.finish()
     if it < STEPS:
         opt.step(net.grads)
-        if MODE != 'const':
+        if MODE in ('ema', 'isqrt', 'cos'):
             for nm, wb, n in params:
                 ema_upd(dev.q, ((n + 127) // 128 * 128,), None, wb, shadow[nm],
                         np.int32(n), np.float32(BETA))
@@ -146,7 +147,7 @@ for it in range(STEPS + 1):
 
 last_val = val_loss()
 ema_val = None
-if MODE != 'const':
+if MODE in ('ema', 'isqrt', 'cos'):
     orig = {nm: dev.down(wb, (n,), np.float32).copy() for nm, wb, n in params}
     for nm, wb, n in params:
         ema_to_w(dev.q, ((n + 127) // 128 * 128,), None, shadow[nm], wb, np.int32(n))
