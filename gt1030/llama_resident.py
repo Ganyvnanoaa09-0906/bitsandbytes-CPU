@@ -129,6 +129,28 @@ __kernel void merge_dqkv_gqa(__global const float* dQ, __global const float* dKV
             dKV[((n + total) * T + t) * HD + dd];
     }
 }
+__kernel void repeat_kv(__global const float* SRC, __global float* DST,
+                        int T, int HD, int NH, int G, int NKV) {
+    // DST 有 B*NH 个头；头 n 取 SRC 的头 (n/NH)*NKV + (n%NH)/G
+    int i = get_global_id(0);          // 0 .. T*HD-1
+    int n = get_global_id(1);
+    int srcn = (n / NH) * NKV + ((n % NH) / G);
+    DST[n * T * HD + i] = SRC[srcn * T * HD + i];
+}
+__kernel void reduce_kv(__global const float* SRC, __global float* DST,
+                        int T, int HD, int NH, int G, int NKV, int beta) {
+    // DST（B*NKV 个头）的每个头 = SRC 里同组 G 个头的和
+    int i = get_global_id(0);
+    int n = get_global_id(1);          // 0 .. B*NKV-1
+    int b = n / NKV, kv = n % NKV;
+    float acc = 0.f;
+    for (int g = 0; g < G; ++g) {
+        int srcn = b * NH + kv * G + g;
+        acc += SRC[srcn * T * HD + i];
+    }
+    if (beta != 0) DST[n * T * HD + i] += acc;
+    else DST[n * T * HD + i] = acc;
+}
 __kernel void split_q_gqa(__global const float* qkv, __global float* Q,
                           int T, int HD, int DH, int NH, int NQKV) {
     int i = get_global_id(0);
@@ -291,7 +313,7 @@ __kernel void embed_gather(__global const float* emb, __global const int* ids,
 }
 """
 prog = cl.Program(ctx, KERNELS).build(options=['-cl-mad-enable', '-cl-fast-relaxed-math'])
-KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'split_q_gqa', 'split_kv_gqa', 'merge_dqkv_gqa', 'merge_o', 'split_dout',
+KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'split_q_gqa', 'split_kv_gqa', 'repeat_kv', 'reduce_kv', 'merge_dqkv_gqa', 'merge_o', 'split_dout',
       'merge_dqkv', 'softmax_causal', 'softmax_bwd_causal', 'silu_gate', 'silu_bwd', 'resid_add',
       'rms_bwd', 'adamw_f32', 'embed_gather')
 K = {n: cl.Kernel(prog, n) for n in KN}
@@ -486,6 +508,8 @@ class Engine:
         self.tmp1 = buf(M * DH * 4)
         self.tmp2 = buf(M * DH * 4)
         self.tmpbh = buf(BH * T * HD * 4)
+        self.krep = buf(BH * T * HD * 4) if self.G > 1 else None
+        self.vrep = buf(BH * T * HD * 4) if self.G > 1 else None
         self.tmpr = buf(M * self.r * 4)
         self.sc = dict(
             dattn=buf(M * DH * 4), dO_tok=buf(M * DH * 4), dO=buf(BH * T * HD * 4),
@@ -569,7 +593,7 @@ class Engine:
             sgemm_batched(a['P'], a['V'], self.tmpbh, T, HD, T, BH,
                           a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
         else:
-            # ---- GQA：Q 按 NH、K/V 按 NKV 切；注意力逐 head 计算，K/V 按 h//G 取 ----
+            # ---- GQA：Q 按 NH、K/V 按 NKV 切；K/V 按组复制成 BH 份，四个 GEMM 全部 batched ----
             BHK = self.B * self.NKV
             K['split_q_gqa'](queue, (T * HD, BH), (128, 1), a['qkv'], a['Q'],
                              np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH), np.int32(NQKV))
@@ -579,20 +603,16 @@ class Engine:
                           np.int32(BH), np.int32(T), np.int32(HD))
             K['rope_fwd'](queue, (BHK * T * HD // 2,), (256,), a['K'], self.cos, self.sin,
                           np.int32(BHK), np.int32(T), np.int32(HD))
-            for b in range(self.B):
-                for h in range(self.NH):
-                    kv = b * self.NKV + (h // self.G)
-                    qh = b * self.NH + h
-                    Qs = a['Q'].get_sub_region(qh * T * HD * 4, T * HD * 4)
-                    Ks = a['K'].get_sub_region(kv * T * HD * 4, T * HD * 4)
-                    Vs = a['V'].get_sub_region(kv * T * HD * 4, T * HD * 4)
-                    Ss = a['S'].get_sub_region(qh * T * T * 4, T * T * 4)
-                    Ps = a['P'].get_sub_region(qh * T * T * 4, T * T * 4)
-                    Os = self.tmpbh.get_sub_region(qh * T * HD * 4, T * HD * 4)
-                    sgemm(Qs, Ks, Ss, T, T, HD, tb=True)
-                    K['softmax_causal'](queue, (T * 256, 1), (256, 1), Ss, Ps, np.int32(T),
-                                        np.float32(self.attn_scale))
-                    sgemm(Ps, Vs, Os, T, HD, T)
+            K['repeat_kv'](queue, (T * HD, BH), (128, 1), a['K'], self.krep,
+                           np.int32(T), np.int32(HD), np.int32(self.NH), np.int32(self.G), np.int32(self.NKV))
+            K['repeat_kv'](queue, (T * HD, BH), (128, 1), a['V'], self.vrep,
+                           np.int32(T), np.int32(HD), np.int32(self.NH), np.int32(self.G), np.int32(self.NKV))
+            sgemm_batched(a['Q'], self.krep, a['S'], T, T, HD, BH, tb=True,
+                          a_stride=T * HD, b_stride=T * HD, c_stride=T * T)
+            K['softmax_causal'](queue, (T * 256, BH), (256, 1), a['S'], a['P'], np.int32(T),
+                                np.float32(self.attn_scale))
+            sgemm_batched(a['P'], self.vrep, self.tmpbh, T, HD, T, BH,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
         K['merge_o'](queue, (T * HD, BH), (128, 1), self.tmpbh, a['o_tok'],
                      np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
         sgemm(a['o_tok'], W['wo'], self.tmp1, M, DH, DH)
@@ -659,30 +679,28 @@ class Engine:
             K['merge_dqkv'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dV'], s['dqkv'],
                             np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
         else:
-            # ---- GQA 反向：dQ 逐 Q head；dK/dV 按 KV 组累加（组内第一个 head 覆盖、其余 beta=1）----
+            # ---- GQA 反向：K/V 重新复制成 BH 份，四个 GEMM batched，再按组归约 dK/dV ----
             BHK = self.B * self.NKV
-            for b in range(self.B):
-                for h in range(self.NH):
-                    j = h // self.G
-                    kv = b * self.NKV + j
-                    qh = b * self.NH + h
-                    dOs = s['dO'].get_sub_region(qh * T * HD * 4, T * HD * 4)
-                    Vs = a['V'].get_sub_region(kv * T * HD * 4, T * HD * 4)
-                    Ps = a['P'].get_sub_region(qh * T * T * 4, T * T * 4)
-                    dPs = s['dP'].get_sub_region(qh * T * T * 4, T * T * 4)
-                    dSs = s['dS'].get_sub_region(qh * T * T * 4, T * T * 4)
-                    Ks = a['K'].get_sub_region(kv * T * HD * 4, T * HD * 4)
-                    Qs = a['Q'].get_sub_region(qh * T * HD * 4, T * HD * 4)
-                    dVs = s['dV'].get_sub_region(kv * T * HD * 4, T * HD * 4)
-                    dKs = s['dK'].get_sub_region(kv * T * HD * 4, T * HD * 4)
-                    dQs = s['dQ'].get_sub_region(qh * T * HD * 4, T * HD * 4)
-                    sgemm(dOs, Vs, dPs, T, T, HD, tb=True)
-                    K['softmax_bwd_causal'](queue, (T * 256, 1), (256, 1), Ps, dPs, dSs,
-                                            np.int32(T), np.float32(self.attn_scale))
-                    beta = 0.0 if (h % self.G == 0) else 1.0    # 组内第一个 head 覆盖
-                    sgemm(Ps, dOs, dVs, T, HD, T, ta=True, beta=beta)
-                    sgemm(dSs, Ks, dQs, T, HD, T)
-                    sgemm(dSs, Qs, dKs, T, HD, T, ta=True, beta=beta)
+            K['repeat_kv'](queue, (T * HD, BH), (128, 1), a['K'], self.krep,
+                           np.int32(T), np.int32(HD), np.int32(self.NH), np.int32(self.G), np.int32(self.NKV))
+            K['repeat_kv'](queue, (T * HD, BH), (128, 1), a['V'], self.vrep,
+                           np.int32(T), np.int32(HD), np.int32(self.NH), np.int32(self.G), np.int32(self.NKV))
+            sgemm_batched(s['dO'], self.vrep, s['dP'], T, T, HD, BH, tb=True,
+                          a_stride=T * HD, b_stride=T * HD, c_stride=T * T)
+            K['softmax_bwd_causal'](queue, (T * 256, BH), (256, 1), a['P'], s['dP'], s['dS'],
+                                    np.int32(T), np.float32(self.attn_scale))
+            sgemm_batched(a['P'], s['dO'], self.tmpbh, T, HD, T, BH, ta=True,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+            K['reduce_kv'](queue, (T * HD, BHK), (128, 1), self.tmpbh, s['dV'],
+                           np.int32(T), np.int32(HD), np.int32(self.NH), np.int32(self.G),
+                           np.int32(self.NKV), np.int32(0))
+            sgemm_batched(s['dS'], self.krep, s['dQ'], T, HD, T, BH,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+            sgemm_batched(s['dS'], a['Q'], self.tmpbh, T, HD, T, BH, ta=True,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+            K['reduce_kv'](queue, (T * HD, BHK), (128, 1), self.tmpbh, s['dK'],
+                           np.int32(T), np.int32(HD), np.int32(self.NH), np.int32(self.G),
+                           np.int32(self.NKV), np.int32(0))
             K['rope_bwd'](queue, (BH * T * HD // 2,), (256,), s['dQ'], self.cos, self.sin,
                           np.int32(BH), np.int32(T), np.int32(HD))
             K['rope_bwd'](queue, (BHK * T * HD // 2,), (256,), s['dK'], self.cos, self.sin,
