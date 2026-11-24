@@ -110,6 +110,25 @@ __kernel void rope_bwd(__global float* DX, __global const float* cosT, __global 
     DX[base + hk] = d0 * c + d1 * s;
     DX[base + hk + hd2] = -d0 * s + d1 * c;
 }
+__kernel void merge_dqkv_gqa(__global const float* dQ, __global const float* dKV,
+                             __global float* dqkv, int T, int HD, int DH,
+                             int NH, int NKV, int NQKV, int which) {
+    // which=0: dQ (NH 头) ; which=1: dK/dV (NKV 头, dKV 里前一半是 dK、后一半是 dV)
+    int i = get_global_id(0);
+    if (i >= T * HD) return;
+    int n = get_global_id(1), dd = i % HD, t = (i / HD) % T;
+    int h = (which == 0) ? (n % NH) : (n % NKV);
+    int b = (which == 0) ? (n / NH) : (n / NKV);
+    int m = b * T + t;
+    if (which == 0) {
+        dqkv[m * NQKV + h * HD + dd] = dQ[(n * T + t) * HD + dd];
+    } else {
+        int total = get_global_size(1) / 2;      // 不依赖，改用参数
+        dqkv[m * NQKV + DH + h * HD + dd] = dKV[(n * T + t) * HD + dd];
+        dqkv[m * NQKV + DH + NKV * HD + h * HD + dd] =
+            dKV[((n + total) * T + t) * HD + dd];
+    }
+}
 __kernel void split_q_gqa(__global const float* qkv, __global float* Q,
                           int T, int HD, int DH, int NH, int NQKV) {
     int i = get_global_id(0);
@@ -272,7 +291,7 @@ __kernel void embed_gather(__global const float* emb, __global const int* ids,
 }
 """
 prog = cl.Program(ctx, KERNELS).build(options=['-cl-mad-enable', '-cl-fast-relaxed-math'])
-KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'split_q_gqa', 'split_kv_gqa', 'merge_o', 'split_dout',
+KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'split_q_gqa', 'split_kv_gqa', 'merge_dqkv_gqa', 'merge_o', 'split_dout',
       'merge_dqkv', 'softmax_causal', 'softmax_bwd_causal', 'silu_gate', 'silu_bwd', 'resid_add',
       'rms_bwd', 'adamw_f32', 'embed_gather')
 K = {n: cl.Kernel(prog, n) for n in KN}
@@ -624,22 +643,58 @@ class Engine:
         self.lora_bwd(a['o_tok'], lo['o'], s['dattn'], M, DH, DH, s['dO_tok'])    # + o adapter dx
         K['split_dout'](queue, (T * HD, BH), (128, 1), s['dO_tok'], s['dO'],
                         np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
-        sgemm_batched(s['dO'], a['V'], s['dP'], T, T, HD, BH, tb=True,
-                      a_stride=T * HD, b_stride=T * HD, c_stride=T * T)
-        K['softmax_bwd_causal'](queue, (T * 256, BH), (256, 1), a['P'], s['dP'], s['dS'],
-                                np.int32(T), np.float32(self.attn_scale))
-        sgemm_batched(a['P'], s['dO'], s['dV'], T, HD, T, BH, ta=True,
-                      a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
-        sgemm_batched(s['dS'], a['K'], s['dQ'], T, HD, T, BH,
-                      a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
-        sgemm_batched(s['dS'], a['Q'], s['dK'], T, HD, T, BH, ta=True,
-                      a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
-        K['rope_bwd'](queue, (BH * T * HD // 2,), (256,), s['dQ'], self.cos, self.sin,
-                      np.int32(BH), np.int32(T), np.int32(HD))
-        K['rope_bwd'](queue, (BH * T * HD // 2,), (256,), s['dK'], self.cos, self.sin,
-                      np.int32(BH), np.int32(T), np.int32(HD))
-        K['merge_dqkv'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dV'], s['dqkv'],
-                        np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
+        if self.G == 1:
+            sgemm_batched(s['dO'], a['V'], s['dP'], T, T, HD, BH, tb=True,
+                          a_stride=T * HD, b_stride=T * HD, c_stride=T * T)
+            K['softmax_bwd_causal'](queue, (T * 256, BH), (256, 1), a['P'], s['dP'], s['dS'],
+                                    np.int32(T), np.float32(self.attn_scale))
+            sgemm_batched(a['P'], s['dO'], s['dV'], T, HD, T, BH, ta=True,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+            sgemm_batched(s['dS'], a['K'], s['dQ'], T, HD, T, BH,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+            sgemm_batched(s['dS'], a['Q'], s['dK'], T, HD, T, BH, ta=True,
+                          a_stride=T * T, b_stride=T * HD, c_stride=T * HD)
+            K['rope_bwd'](queue, (BH * T * HD // 2,), (256,), s['dQ'], self.cos, self.sin,
+                          np.int32(BH), np.int32(T), np.int32(HD))
+            K['rope_bwd'](queue, (BH * T * HD // 2,), (256,), s['dK'], self.cos, self.sin,
+                          np.int32(BH), np.int32(T), np.int32(HD))
+            K['merge_dqkv'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dV'], s['dqkv'],
+                            np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
+        else:
+            # ---- GQA 反向：dQ 逐 Q head；dK/dV 按 KV 组累加（组内第一个 head 覆盖、其余 beta=1）----
+            BHK = self.B * self.NKV
+            for b in range(self.B):
+                for h in range(self.NH):
+                    j = h // self.G
+                    kv = b * self.NKV + j
+                    qh = b * self.NH + h
+                    dOs = s['dO'].get_sub_region(qh * T * HD * 4, T * HD * 4)
+                    Vs = a['V'].get_sub_region(kv * T * HD * 4, T * HD * 4)
+                    Ps = a['P'].get_sub_region(qh * T * T * 4, T * T * 4)
+                    dPs = s['dP'].get_sub_region(qh * T * T * 4, T * T * 4)
+                    dSs = s['dS'].get_sub_region(qh * T * T * 4, T * T * 4)
+                    Ks = a['K'].get_sub_region(kv * T * HD * 4, T * HD * 4)
+                    Qs = a['Q'].get_sub_region(qh * T * HD * 4, T * HD * 4)
+                    dVs = s['dV'].get_sub_region(kv * T * HD * 4, T * HD * 4)
+                    dKs = s['dK'].get_sub_region(kv * T * HD * 4, T * HD * 4)
+                    dQs = s['dQ'].get_sub_region(qh * T * HD * 4, T * HD * 4)
+                    sgemm(dOs, Vs, dPs, T, T, HD, tb=True)
+                    K['softmax_bwd_causal'](queue, (T * 256, 1), (256, 1), Ps, dPs, dSs,
+                                            np.int32(T), np.float32(self.attn_scale))
+                    beta = 0.0 if (h % self.G == 0) else 1.0    # 组内第一个 head 覆盖
+                    sgemm(Ps, dOs, dVs, T, HD, T, ta=True, beta=beta)
+                    sgemm(dSs, Ks, dQs, T, HD, T)
+                    sgemm(dSs, Qs, dKs, T, HD, T, ta=True, beta=beta)
+            K['rope_bwd'](queue, (BH * T * HD // 2,), (256,), s['dQ'], self.cos, self.sin,
+                          np.int32(BH), np.int32(T), np.int32(HD))
+            K['rope_bwd'](queue, (BHK * T * HD // 2,), (256,), s['dK'], self.cos, self.sin,
+                          np.int32(BHK), np.int32(T), np.int32(HD))
+            K['merge_dqkv_gqa'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dqkv'],
+                                np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH),
+                                np.int32(self.NKV), np.int32(self.NQKV), np.int32(0))
+            K['merge_dqkv_gqa'](queue, (T * HD, BHK), (128, 1), s['dQ'], s['dK'], s['dqkv'],
+                                np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH),
+                                np.int32(self.NKV), np.int32(self.NQKV), np.int32(1))
         sgemm(s['dqkv'], lay['wqkv'], s['dh'], M, DH, self.NQKV, tb=True)         # dh = dqkv wqkv^T
         self.lora_bwd(a['h'], lo['qkv'], s['dqkv'], M, DH, self.NQKV, s['dh'])    # + qkv adapter dx
         K['rms_bwd'](queue, (M * 64,), (64,), self.xb[li], s['dh'], lay['n1'], a['r'], s['rms_s'],
