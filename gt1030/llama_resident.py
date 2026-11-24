@@ -110,23 +110,22 @@ __kernel void rope_bwd(__global float* DX, __global const float* cosT, __global 
     DX[base + hk] = d0 * c + d1 * s;
     DX[base + hk + hd2] = -d0 * s + d1 * c;
 }
-__kernel void merge_dqkv_gqa(__global const float* dQ, __global const float* dKV,
-                             __global float* dqkv, int T, int HD, int DH,
-                             int NH, int NKV, int NQKV, int which) {
-    // which=0: dQ (NH 头) ; which=1: dK/dV (NKV 头, dKV 里前一半是 dK、后一半是 dV)
+__kernel void merge_dqkv_gqa(__global const float* dQ, __global const float* dK,
+                             __global const float* dV, __global float* dqkv,
+                             int T, int HD, int DH, int NH, int NKV, int NQKV, int which) {
+    // which=0: 写 Q 段（按 NH 头）；which=1: 写 K 段与 V 段（按 NKV 头，来源分别是 dK 与 dV）
     int i = get_global_id(0);
     if (i >= T * HD) return;
     int n = get_global_id(1), dd = i % HD, t = (i / HD) % T;
     int h = (which == 0) ? (n % NH) : (n % NKV);
     int b = (which == 0) ? (n / NH) : (n / NKV);
     int m = b * T + t;
+    int src = (n * T + t) * HD + dd;
     if (which == 0) {
-        dqkv[m * NQKV + h * HD + dd] = dQ[(n * T + t) * HD + dd];
+        dqkv[m * NQKV + h * HD + dd] = dQ[src];
     } else {
-        int total = get_global_size(1) / 2;      // 不依赖，改用参数
-        dqkv[m * NQKV + DH + h * HD + dd] = dKV[(n * T + t) * HD + dd];
-        dqkv[m * NQKV + DH + NKV * HD + h * HD + dd] =
-            dKV[((n + total) * T + t) * HD + dd];
+        dqkv[m * NQKV + DH + h * HD + dd] = dK[src];
+        dqkv[m * NQKV + DH + NKV * HD + h * HD + dd] = dV[src];
     }
 }
 __kernel void transpose2d(__global const float* SRC, __global float* DST, int rows, int cols) {
@@ -430,6 +429,10 @@ class Engine:
         self.THETA = tc.get('rope_theta', 10000.0)
         self.VOCAB = tc['vocab_size']
         self.B, self.T = int(batch), tokens
+        if self.B > 1:
+            raise ValueError(
+                'batch > 1 暂不支持（A.17.84/A.17.88）：GQA 的 repeat_kv/reduce_kv 在 B>1 时索引不对，'
+                '实测会静默崩进程。B=1 + T=128 是当前验证过的配置（19.4 token/s）。')
         self.M = self.B * tokens
         self.BH = self.B * self.NH
         self.r = r
@@ -464,6 +467,18 @@ class Engine:
         self.wlmT = up(state['lm_head.weight'].float().numpy().copy())
         self.embed = state['model.embed_tokens.weight'].float().numpy()
         del state
+        # ---- 显存护栏 ----
+        # 28 层 + T=256 时：权重 2819 MB(fp16) + lm_head 1244 MB + 激活 ~840 MB + 转置 scratch ~200 MB
+        # ≈ 5.2 GB，超过本机可用显存 ⇒ 第二步会 0xC0000005 静默崩进程（A.17.88）。
+        # T=128 是实测最优（19.4 token/s）且稳定；超过就明确报错，不要静默死。
+        _need_mb = (self.NL * (2800 if use_half else 5600) / 28.0
+                    + 1250 + self.NL * (self.T * 30) / 128.0)
+        if self.T > 128 and _need_mb > 5000:
+            raise ValueError(
+                '显存不够：%d 层 + T=%d 预计需 ~%.0f MB，超过本机可用（约 5000 MB）。\n'
+                '  实测最优且稳定的配置是 T=128（19.4 token/s）；要跑更长序列请减少层数（limit_layers）'
+                % (self.NL, self.T, _need_mb))
+
         self._alloc()
         # ---- fp16 权重存储（§7.122 / A.17.72；默认关闭）----
         # 省的是"权重常驻"的 50%：4.85 GB -> 2.4 GB。存取见 gt1030/llama_halfstore.py。
@@ -744,10 +759,10 @@ class Engine:
                           np.int32(BH), np.int32(T), np.int32(HD))
             K['rope_bwd'](queue, (BHK * T * HD // 2,), (256,), s['dK'], self.cos, self.sin,
                           np.int32(BHK), np.int32(T), np.int32(HD))
-            K['merge_dqkv_gqa'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dqkv'],
+            K['merge_dqkv_gqa'](queue, (T * HD, BH), (128, 1), s['dQ'], s['dK'], s['dV'], s['dqkv'],
                                 np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH),
                                 np.int32(self.NKV), np.int32(self.NQKV), np.int32(0))
-            K['merge_dqkv_gqa'](queue, (T * HD, BHK), (128, 1), s['dQ'], s['dK'], s['dqkv'],
+            K['merge_dqkv_gqa'](queue, (T * HD, BHK), (128, 1), s['dQ'], s['dK'], s['dV'], s['dqkv'],
                                 np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH),
                                 np.int32(self.NKV), np.int32(self.NQKV), np.int32(1))
         sgemm(s['dqkv'], WT['wqkv'], s['dh'], M, DH, self.NQKV)         # dh = dqkv wqkv^T
