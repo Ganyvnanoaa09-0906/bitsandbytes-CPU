@@ -129,6 +129,17 @@ __kernel void merge_dqkv_gqa(__global const float* dQ, __global const float* dKV
             dKV[((n + total) * T + t) * HD + dd];
     }
 }
+__kernel void transpose2d(__global const float* SRC, __global float* DST, int rows, int cols) {
+    // SRC: (rows, cols) -> DST: (cols, rows)；32x32 共享内存分块（非合并版只有 ~0.7 GB/s）
+    __local float tile[16][17];
+    int x = get_global_id(0), y = get_global_id(1);
+    int lx = get_local_id(0), ly = get_local_id(1);
+    if (x < cols && y < rows) tile[ly][lx] = SRC[y * cols + x];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int ty = get_group_id(0) * 16 + ly;      // 目标行 = SRC 的列块
+    int tx = get_group_id(1) * 16 + lx;      // 目标列 = SRC 的行块
+    if (ty < cols && tx < rows) DST[ty * rows + tx] = tile[lx][ly];
+}
 __kernel void repeat_kv(__global const float* SRC, __global float* DST,
                         int T, int HD, int NH, int G, int NKV) {
     // DST 有 B*NH 个头；头 n 取 SRC 的头 (n/NH)*NKV + (n%NH)/G
@@ -315,7 +326,7 @@ __kernel void embed_gather(__global const float* emb, __global const int* ids,
 prog = cl.Program(ctx, KERNELS).build(options=['-cl-mad-enable', '-cl-fast-relaxed-math'])
 KN = ('rms_stats', 'rms_apply', 'rope_fwd', 'rope_bwd', 'split_qkv', 'split_q_gqa', 'split_kv_gqa', 'repeat_kv', 'reduce_kv', 'merge_dqkv_gqa', 'merge_o', 'split_dout',
       'merge_dqkv', 'softmax_causal', 'softmax_bwd_causal', 'silu_gate', 'silu_bwd', 'resid_add',
-      'rms_bwd', 'adamw_f32', 'embed_gather')
+      'rms_bwd', 'adamw_f32', 'embed_gather', 'transpose2d')
 K = {n: cl.Kernel(prog, n) for n in KN}
 
 
@@ -493,6 +504,33 @@ class Engine:
         self._wcache[li] = out
         return out
 
+
+    def _wshape(self):
+        """本层 5 个权重的 (rows, cols)。"""
+        return dict(wqkv=(self.DH, self.NQKV), wo=(self.DH, self.DH),
+                    wg=(self.DH, self.FF), wu=(self.DH, self.FF), wd=(self.FF, self.DH))
+
+    def _wt(self, li):
+        """第 li 层权重的**转置**副本（fp32），让反向从 NT 改成 NN。
+
+        A.17.86 实测：反向 `dX = dY·Wᵀ` 是 CLBlast 的 NT 形式，只有 179~193 GFLOPS；
+        改成 NN（485 GFLOPS）需要 (N,K) 布局的权重。转置成本 ~4 ms/层，反向能省 1.5~2.5 s ⇒ 净赚。
+        """
+        src = self._w(li)
+        out = {}
+        d = self.hl.dev
+        for nm, (rows, cols) in self._wshape().items():
+            key = ('wt', nm)
+            dst = self._wcache.get(key)
+            if dst is None:
+                dst = d.buf(rows * cols * 4)
+                self._wcache[key] = dst
+            K['transpose2d'](queue,
+                             ((cols + 15) // 16 * 16, (rows + 15) // 16 * 16), (16, 16),
+                             src[nm], dst, np.int32(rows), np.int32(cols))
+            out[nm] = dst
+        return out
+
     def _alloc(self):
         M, T, DH, HD, FF, V = self.M, self.T, self.DH, self.HD, self.FF, self.VOCAB
         BH = self.BH
@@ -644,20 +682,21 @@ class Engine:
         DH, FF, T, HD, BH, M = self.DH, self.FF, self.T, self.HD, self.BH, self.M
         lay, a, s = self.layers[li], self.acts[li], self.sc
         W = self._w(li) if self.use_half else lay
+        WT = self._wt(li) if self.use_half else lay   # 转置副本：让反向走 NN
         lo = self.lora[li]
         # ---------------- SwiGLU MLP ----------------
-        sgemm(dx_out, W['wd'], s['dg'], M, FF, DH, tb=True)                     # dg = dy wd^T
+        sgemm(dx_out, WT['wd'], s['dg'], M, FF, DH)                     # dg = dy wd^T
         self.lora_bwd(a['g'], lo['down'], dx_out, M, FF, DH, s['dg'])             # + down adapter dx
         K['silu_bwd'](queue, (M * FF,), (256,), a['a'], a['b'], s['dg'], s['da'], s['db'], np.int32(M * FF))
-        sgemm(s['da'], W['wg'], s['dh2'], M, DH, FF, tb=True)                   # dh2 = da wg^T
-        sgemm(s['db'], W['wu'], s['dh2'], M, DH, FF, tb=True, beta=1.0)         #    += db wu^T
+        sgemm(s['da'], WT['wg'], s['dh2'], M, DH, FF)                   # dh2 = da wg^T
+        sgemm(s['db'], WT['wu'], s['dh2'], M, DH, FF, beta=1.0)         #    += db wu^T
         self.lora_bwd(a['h2'], lo['gate'], s['da'], M, DH, FF, s['dh2'])          # + gate adapter dx
         self.lora_bwd(a['h2'], lo['up'], s['db'], M, DH, FF, s['dh2'])            # + up adapter dx
         K['rms_bwd'](queue, (M * 64,), (64,), a['x1'], s['dh2'], lay['n2'], a['r2'], s['rms_s'], s['dmlp'],
                      np.int32(M), np.int32(DH))
         K['resid_add'](queue, (M * DH,), (256,), dx_out, s['dmlp'], s['dattn'], np.int32(M * DH), np.float32(1.0))
         # ---------------- attention ----------------
-        sgemm(s['dattn'], W['wo'], s['dO_tok'], M, DH, DH, tb=True)             # dO_tok = dattn wo^T
+        sgemm(s['dattn'], WT['wo'], s['dO_tok'], M, DH, DH)             # dO_tok = dattn wo^T
         self.lora_bwd(a['o_tok'], lo['o'], s['dattn'], M, DH, DH, s['dO_tok'])    # + o adapter dx
         K['split_dout'](queue, (T * HD, BH), (128, 1), s['dO_tok'], s['dO'],
                         np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH))
@@ -711,7 +750,7 @@ class Engine:
             K['merge_dqkv_gqa'](queue, (T * HD, BHK), (128, 1), s['dQ'], s['dK'], s['dqkv'],
                                 np.int32(T), np.int32(HD), np.int32(DH), np.int32(self.NH),
                                 np.int32(self.NKV), np.int32(self.NQKV), np.int32(1))
-        sgemm(s['dqkv'], W['wqkv'], s['dh'], M, DH, self.NQKV, tb=True)         # dh = dqkv wqkv^T
+        sgemm(s['dqkv'], WT['wqkv'], s['dh'], M, DH, self.NQKV)         # dh = dqkv wqkv^T
         self.lora_bwd(a['h'], lo['qkv'], s['dqkv'], M, DH, self.NQKV, s['dh'])    # + qkv adapter dx
         K['rms_bwd'](queue, (M * 64,), (64,), self.xb[li], s['dh'], lay['n1'], a['r'], s['rms_s'],
                      s['tmp'], np.int32(M), np.int32(DH))
