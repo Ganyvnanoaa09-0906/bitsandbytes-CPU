@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """sd_fp32_flash.py — fp32 自注意力的 **tile 化（flash 式）**实现。
 
 为什么要有这个文件（A.17.56 / A.17.57 的收口）：
@@ -51,6 +51,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 
 sys.path.insert(0, r"D:\work\bitsandbytes-CPU")
@@ -301,6 +302,24 @@ def gemm_batched_beta(ta, tb, a, b, c, m, n, k, batch, beta=0.0, alpha=1.0):
 
 
 # ----------------------------------------------------------------------------
+# 诊断（FLASH_DEBUG=1 才打印；生产路径零影响）
+# ----------------------------------------------------------------------------
+_DEBUG = os.environ.get('FLASH_DEBUG', '0') == '1'
+
+
+def _log(msg):
+    if _DEBUG:
+        print('[flash] ' + msg, flush=True)
+
+
+def _stats(dev, buf, n):
+    """把缓冲前 n 个浮点读回来看 std/mean/min/max（只在调试时用）。"""
+    a = dev.down(buf, (int(n),), np.float32)
+    return 'std %.3e mean %+.3e min %+.3e max %+.3e' % (
+        float(a.std()), float(a.mean()), float(a.min()), float(a.max()))
+
+
+# ----------------------------------------------------------------------------
 # 主体
 # ----------------------------------------------------------------------------
 class FlashAttnF32(object):
@@ -320,6 +339,8 @@ class FlashAttnF32(object):
         self._states = []
         self.alloc_log = []          # [(tag, bytes)]：本对象的分配明细（probe 用来算账）
         self.stats = dict(fwd_tiles=0, bwd_tiles=0)
+        _log('new FlashAttnF32 name=%s N=%s heads=%s dh=%s tile=%s'
+             % (name, N, heads, dh, tile))
 
     # ---- 形状 ----
     def _shape(self, q, rows_q):
@@ -332,7 +353,14 @@ class FlashAttnF32(object):
 
     # ---- 生命周期 ----
     def reset(self):
-        """每次新的前向之前调用（清掉上一轮遗留的 saved state）。"""
+        """每次新的前向之前调用：清掉上一轮遗留的 saved state（**只回收本对象自己的缓冲**）。
+
+        ★ 这里必须显式 `release`，否则上一轮前向的 state（kh/vh/oh/m/l/out）会一直占着
+        arena 到 `end_session()`；更糟的是有人连着前向两次（不做反向）时它们永远不回收。
+        只还「我自己分配、且反向已经用完」的那几块 —— 调用方（net）手里的激活一律不碰。
+        """
+        for st in self._states:
+            self._release([st['kh'], st['vh'], st['m'], st['l'], st['out']])
         self._states = []
         self.alloc_log = []
         self.stats = dict(fwd_tiles=0, bwd_tiles=0)
@@ -341,6 +369,20 @@ class FlashAttnF32(object):
         b = self.dev.buf(int(nbytes))
         self.alloc_log.append((tag, int(nbytes)))
         return b
+
+    def _release(self, bufs):
+        """把本对象用完的临时缓冲还给 arena。
+
+        ★ 必须先 `dev.q.finish()`：pyopencl 的 launch 是异步的，内核还没读完就把区域还回去，
+        下一次 `buf()` 会把它发给别人 —— 那正是「显存被静默踩成 0」的典型来源。
+        """
+        dev = self.dev
+        dev.q.finish()
+        for b in bufs:
+            if b is not None:
+                dev.release(b)
+        if _DEBUG and bufs:
+            _log('release %d bufs -> off %.0f MB' % (len(bufs), dev._off / 1e6))
 
     # ---- 前向：接口同 Transformer2DF32._attn ----
     def attn(self, q, k_, v, Tk, rows_q, rows_k):
@@ -391,10 +433,19 @@ class FlashAttnF32(object):
         kk['fa_merge_norm'](d.q, _grid(int(rows_q) * C), None, oh, l, out,
                             np.int32(N), np.int32(T), np.int32(heads), np.int32(dh),
                             np.int32(B), np.int32(TILE))
+        if _DEBUG:
+            d.q.finish()
+            _log('attn %s T=%d Tk=%d tile=%d B=%d | q %s | l[0:%d] %s | out %s | '
+                 'off %.0f MB chunks %d bufs %d'
+                 % (self.name, T, Tk, TILE, B, _stats(d, q, 8), min(B * T, 8),
+                    _stats(d, l, min(B * T, 8)), _stats(d, out, 8),
+                    d._off / 1e6, len(d.arenas), len(d._map)))
         self._states.append(dict(q=q, kh=kh, vh=vh, m=m, l=l, out=out,
                                  Tk=int(Tk), TILE=TILE, N=N, heads=heads, dh=dh, T=T,
                                  rows_q=int(rows_q), rows_k=int(rows_k)))
         self.stats['fwd_tiles'] = ntile
+        # S/P tile、q tile、O 累加器只在本函数内有意义 —— 立刻回收（state 仍是 kh/vh/oh/m/l/out）
+        self._release([qt, sp, ot, oh])
         return out
 
     # ---- 反向：接口同 Transformer2DF32._attn_bwd ----
@@ -460,7 +511,18 @@ class FlashAttnF32(object):
                               np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
         kk['f32_merge_heads'](d.q, _grid(B * Tk * dh), None, dVh, dv_tok,
                               np.int32(N), np.int32(Tk), np.int32(heads), np.int32(dh))
+        if _DEBUG:
+            d.q.finish()
+            _log('bwd %s T=%d Tk=%d | dO %s | out(保存的 O) %s | dq %s | dk %s | dv %s | '
+                 'off %.0f MB bufs %d'
+                 % (self.name, T, Tk, _stats(d, dO, 8), _stats(d, out, 8),
+                    _stats(d, dq_tok, 8), _stats(d, dk_tok, 8), _stats(d, dv_tok, 8),
+                    d._off / 1e6, len(d._map)))
         self.stats['bwd_tiles'] = ntile
+        # 反向用完就还：tile 缓冲 + 逐头 dK/dV + **本块保存的 state**（q 是调用方的，不动）。
+        # 三个 token 布局的输出是返回给调用方的，绝不能回收。
+        self._release([delta, qt, dot, sp, dpt, dqt, dtl, dKh, dVh,
+                       kh, vh, m, l, out])
         return dq_tok, dk_tok, dv_tok
 
     # ---- 与 _attn/_attn_bwd 同名的别名（方便原地换心）----
