@@ -147,3 +147,43 @@ wandb/
 
 # 空目录占位不需要
 !.gitkeep
+
+# ============================================================
+# 本地实验/会话产物（dev15 起不入库；本地文件保留）
+# GitHub 仓库只放产品 + 长期文档 + 可复现工具。
+# ============================================================
+/SESSION_REPORT.md
+/FOR_DOUBAO.md
+/CURRENT_STATUS.md
+/PROJECT_CODE_REVIEW.md
+/REPORT_clean_ar_clip.md
+/PRETRAIN_RUN2.md
+/SPEED_FINDINGS.md
+/LOOP_VERDICT.md
+/BOS_FIX.md
+/BNB_PATH_TRAP.md
+/DATA_REPORT.md
+/POOL_STATUS.md
+/EFST_README.md
+/bench_results/SESSION_SUMMARY_*.md
+/i5build/MORNING_HANDOFF.md
+/*.ps1
+!/termux_adb_test.ps1
+/*.cpp
+/*.h
+/*.cl
+/*.txt
+!/Linux验证流程.txt
+!/预编译包说明.txt
+/*.c
+!/bench_kernel.c
+/*.bak
+/.autotune_threads.json
+/_q3_concurrency.json
+/ab_muon*.json
+/termux_train_result.json
+/docs_cpu/
+/.ultralytics/
+/dist_*/
+*.failed_*
+*.failed
