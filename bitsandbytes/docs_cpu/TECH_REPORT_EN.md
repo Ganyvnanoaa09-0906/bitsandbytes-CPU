@@ -392,7 +392,7 @@ not mean "GEMM meets the target"** -- the two numbers have to be reported separa
 device returns only a 4-byte loss.
 
 **When to use the iGPU**: M=1 belongs to the CPU; **M>=64 belongs to the iGPU (about 2x)**.
-**Concurrency is not the answer**: the iGPU retains 40-54% and the CPU 53-61% (shared L3 thrashed), so
+**Concurrency is not the answer**: the iGPU retains 40-54% and the CPU 53-61% (shared L3 thrashed). **Caveat (2026-12-06 recheck):** retention is not a constant — the recorded run kept 54%/53% and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` measured 94%/80% (iGPU alone at only half the earlier throughput) and projected 1.73x > 1.11x. The recommendation stands (the gain is not robust), but the numbers must always carry the iGPU clock state they came from (see QUICKSTART §4.11), so
 concurrency gives 1.1-1.3x against 1.51x sequential.
 
 **Applicability**: experimental, script-level, not in the wheel; iGPU training pays only on layers with

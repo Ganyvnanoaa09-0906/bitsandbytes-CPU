@@ -368,12 +368,12 @@ a real Qwen-structure full chain (8×1024 hidden, weights resident) measures **1
 seq=128** but **0.70x at seq=512** — DML's `F.sdpa` is 3-7x slower than CPU at long
 sequences (measured 158ms vs 22.9ms at S=1024), and the specialized
 `multi_head_attention` kernel requires a newer GPU driver (27.20.11032 on this machine
-is not supported). **Conclusion: enable only for short-sequence (seq≤256) training;
+is not supported). **Conclusion: enable only when batch×seq ≤ 256 tokens (that is exactly the fallback gate);
 long sequences, small models (H<1024) and quantized bases should stay pure CPU.**
 
 **Compatibility & machine self-check**: the executor uses the generic DirectML (D3D12)
 interface and was measured on AMD Radeon(TM) Graphics (R5-4500U). Intel UHD 630
-(i5-10400 etc.) runs the same interface — since R8 the executor is **machine-adaptive,
+(i5-10400 etc.) runs the same interface — since the R8 round introduced the calibration gate, the executor is **machine-adaptive,
 no manual pre-judgement needed**: the memory cap scales with system RAM, and at startup
 `calibrate_gpu()` measures the local iGPU/CPU GEMM ratio (two rounds, best kept, long
 warmup for iGPU clocks — a single round jitters ±0.1); below the gate (default 1.10,
@@ -384,10 +384,10 @@ calibration value and verdict. A "Basic Render Driver / software adapter" messag
 the vendor graphics driver is not installed or not active — the executor refuses to
 enable itself.
 
-**The async/concurrency squeeze is a proven dead end (R9)**: true CPU/iGPU concurrency
+**The async/concurrency squeeze is a proven dead end (R9 round)**: true CPU/iGPU concurrency
 is technically achievable (a background drain thread; 1.32x on a mixed workload), but
 applied to training it measured 0.83x vs resident — on this machine the iGPU is faster
-than the CPU, so any batch fraction given to the CPU lands on the critical path. Do not
+than the CPU, so any batch fraction given to the CPU lands on the critical path. **Caveat (2026-12-06 recheck)**: the retention percentages are not constants — the recorded run kept 54% (iGPU) / 53% (CPU) and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` on this machine measured 94% / 80% and projected 1.73x > 1.11x, with the iGPU alone at only 252 GFLOPS (about half the earlier 551) — retention depends strongly on the iGPU clock state. **The recommendation (do not overlap) stands because the gain is not robust, but never quote these numbers without the iGPU state they were measured in.** Do not
 attempt "half CPU, half iGPU" data-parallel or operator-split schemes.
 
 **Not for image-generation (SD) training**: measured on the same machine, every
@@ -562,7 +562,6 @@ py -3.11 scripts/igpu/igpu_fp16_tune.py              :: fp16 pure-compute tuning
 API in the wheel. Treat it as a measurement/verification tool. It is a different path from the
 DirectML executor in 4.8 (DirectML is Windows-only, OpenCL is cross-platform); do not mix conclusions.
 
-**dev15 status**: still not wired to Python. Wiring it is three steps: ① define a `gemv_fp16w` op in `bitsandbytes/_ops.py` via `torch.library.define`; ② register a CPU kernel that calls `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}` through ctypes; ③ add the public API in `functional.py` plus a unit test. The C side (all three exports) is complete — only the Python wrapper is missing.
 
 ### 4.12 The 4-bit optimizer (AdamW4bit: half the state of 8-bit)
 

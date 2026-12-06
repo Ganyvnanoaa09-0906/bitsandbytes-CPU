@@ -300,11 +300,11 @@ D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py -
 （8 层 1024 宽，权重常驻）**seq=128：1.35×**；但 **seq=512：0.70×**——DML 的
 `F.sdpa` 在长序列上比 CPU 慢 3~7 倍（S=1024 实测 158ms vs 22.9ms），且专用
 `multi_head_attention` 内核需要较新的 GPU 驱动（本机 27.20.11032 不支持）。
-**结论：只建议 seq≤256 的短序列训练开启；长序列、小模型（H<1024）、量化基座
+**结论：只建议「batch×seq ≤ 256 token」的短序列训练开启（这正是自动回退的门槛口径）；长序列、小模型（H<1024）、量化基座
 请保持纯 CPU。**
 
 **兼容性与换机自查**：本执行器基于通用 DirectML（D3D12）接口，已在 AMD Radeon(TM)
-Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口——自 R8 起执行器
+Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口——自 R8 轮引入校准门槛后，执行器
 为**换机自适应，无需人工预判**：内存上限按整机内存等比缩放，启动时 `calibrate_gpu()`
 实测本机核显/CPU GEMM 吞吐比（两轮取较好、长预热促核显爬频——单轮实测有 ±0.1 抖动），
 低于门槛（默认 1.10，`--igpu_min_gain 0` 跳过）自动回退并打印实测值，即「弱核显机器
@@ -312,7 +312,7 @@ Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口—
 打印校准值与判定。若提示「Basic Render Driver / 软件适配器」，说明未安装或未启用
 厂商图形驱动，执行器会自动拒绝启用。
 
-**异步/并发压榨已证死路（R9）**：CPU/核显真并发技术上是可行的（后台排空线程，
+**异步/并发压榨已证死路（R9 轮实验）**：CPU/核显真并发技术上是可行的（后台排空线程，
 混合负载 1.32×），但用于训练实测 0.83× vs 常驻——本机核显快于 CPU，分批给 CPU
 只会坐上关键路径。不要尝试「半 CPU 半核显」的数据并行或算子切分方案。
 
@@ -464,8 +464,7 @@ worksize 98304）实测 **1290 GFLOPS = GT 1030 理论值 1127 的 1.14×**；�
 权重对拍相对误差 7.6e-05，先对拍再读速度。
 
 **什么时候用核显（由 M 决定，不是"谁快"）**：M=1 给 CPU；**M≥64 给核显（约 2×）**。
-**异步并发不要做**：CPU 与核显同时跑时，iGPU 只保留 40~54%、CPU 只剩 53~61%（共享的 8 MB L3
-被 CPU 工作集挤掉），并发 1.1~1.3× 反而不如顺序执行 1.51×。
+**异步并发不要做**：CPU 与核显同时跑会互相拖慢（共享 8 MB L3 被 CPU 工作集挤掉）。历史一轮实测保留率 iGPU **54%** / CPU **53%**（报告 §7.109.5：551→298 GFLOPS、62.6→33.3 units/s），按分项投影并发 **1.1~1.3×**，不如顺序执行 **1.51×**。**但保留率不能当常数引用**：2026-12-06 重跑 `igpu_overlap_probe.py` 得到 iGPU 94% / CPU 80%、投影并发 1.73× > 顺序 1.11× —— 同机核显独跑吞吐只有历史值的一半（252 vs 551 GFLOPS），保留率对核显频率状态极敏感。**结论仍是不建议并发（收益不确定、实现复杂），引用数字时必须带上核显状态。**
 
 **复跑脚本**（仓库根目录，需要 `pyopencl` + CLBlast 动态库）：
 
@@ -479,7 +478,6 @@ py -3.11 scripts/igpu/igpu_fp16_tune.py              :: fp16 纯运算调参（n
 "测量与验证工具"用。它与 §4.8 的 DirectML 执行器是两条不同的路（DirectML 仅 Windows，
 OpenCL 跨平台），结论不能混用。
 
-**dev15 状态**：仍未接入 Python。接线需要三步：①在 `bitsandbytes/_ops.py` 用 `torch.library.define` 定义 `gemv_fp16w` 算子；②注册 CPU kernel，经 ctypes 调 `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`；③在 `functional.py` 加公开 API + 单测。C 侧（含三条导出）已经完备，纯属缺一层 Python 包装。
 
 ### 4.12 4-bit 优化器（AdamW4bit：状态再减半）
 
@@ -835,7 +833,7 @@ chkdsk <盘符>:          （不带 /f —— 只读报告，不修改数据）
 > 在完成镜像或确认恢复方案前，**不要向受损盘写入任何数据**——哪怕一个字节都可能
 > 覆盖 MFT 中待恢复的记录，造成不可逆损失。
 
-### 9.2 第一梯队：本仓库自带的 `sector_mirror`（绕过文件系统）
+### 9.2 尝试用 `sector_mirror`（绕过文件系统）
 
 > **适用**：本仓库仍可用（含已编译的 `sector_mirror.exe` / `sector_mirror_gui.exe`）。
 > 该工具使用 Win32 内核 API（`CreateFile` + `ReadFile`）**绕过文件系统**，直接读取磁盘
@@ -914,7 +912,7 @@ sector_mirror.exe 1 E:\d_drive.img
 - 用 **7-Zip** 提取 `.img`（若文件系统尚可读）；或
 - 用 **Windows File Recovery** 对镜像深度扫描（`winfr` 支持从镜像恢复）。
 
-#### 9.2.5 签名恢复 `sector_carve`（自带，可干翻 winfr 的 signature 模式）
+#### 9.2.5 签名恢复 `sector_carve`
 
 > **用途**：当 **MFT / 文件系统已损坏**、但**数据扇区还在**时，用【文件签名(magic bytes)】
 > **绕过文件系统**直接从镜像/原始扇区里把仍完整的常见文件抠出来 —— 这是 winfr 的
@@ -946,8 +944,7 @@ sector_carve.exe E: D:\carved_mom
 > 恢复 **3200+ 个文件**（照片/压缩包/PDF/MP4/Word/Excel/PPT）；PNG 99.6% 可打开、
 > docx 10/10 有效、MP4 完整；GUI 直扫物理盘恢复 **~95% 可用**。
 
-#### 9.2.6 元数据恢复 `mft_recover`（自带，可打平 winfr 的 regular 模式）
-
+#### 9.2.6 元数据恢复 `mft_recover`
 > **用途**：**MFT 本身还在**（哪怕文件已被删除、目录项已消失），按 `$MFT` 记录里的
 > `$FILE_NAME` / 大小 / 数据运行列表**精确还原**——这就是 winfr 的 regular 模式，但本工具
 > **只读**、**直接吃镜像或盘符**、**不需要挂载 NTFS**，还能按原始名字 + 精确大小输出。
@@ -1003,7 +1000,7 @@ python tools\recovery_pipeline_selftest.py
 - `mft_selftest.py` 还会顺带跑 GUI 版（`mft_recover_gui.exe --selftest`）与 `--flat` 老格式回归；
 - `carve_selftest.py` 会顺带比对 **GUI 版与 CLI 版结果是否一致**（两个前端共用一套内核逻辑，防止改一处漏一处）。
 
-### 9.3 第二梯队：本仓库 / 工具均不可用时 → Windows File Recovery
+### 9.3 或者用时 → Windows File Recovery
 
 > **适用**：**MFT 损坏过于严重，连本仓库 / Python / exe 都无法运行**。退回微软商店的
 > Windows File Recovery。
