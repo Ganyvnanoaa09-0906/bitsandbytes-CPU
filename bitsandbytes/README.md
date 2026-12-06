@@ -5,12 +5,50 @@
 > toolkit and no driver** — just an AVX2 x86-64 CPU (or ARM64 NEON), the CPU build of PyTorch,
 > and 12–16 GB of RAM.
 
-**Version: `0.50.2.dev13`** · import name is unchanged (`import bitsandbytes as bnb`) · MIT.
+**Version: `0.50.2.dev15`** · import name is unchanged (`import bitsandbytes as bnb`) · MIT.
 
 What the CPU backend provides: 8-bit blockwise optimizers (≈2.3 bytes of state per parameter
 instead of 8; the 4-bit optimizer ≈1.03), 4/8-bit layers that run on CPU tensors, the fused
 Gated DeltaNet kernel for Qwen3-Next / Qwen3.5 linear attention, fused `gemm_8bit`, fused
 RMSNorm/SwiGLU (with NT-store fast paths for large outputs), an SSD cold-memory balancer, and a CPU training/concurrency toolbox.
+
+## What's new in `0.50.2.dev15`
+
+**Termux / Android ARM64 is now a verified target — including the new 3-bit kernels.**
+
+`build_termux.sh` was built **on a phone** (Huawei nova 5i Pro, Kirin 810, 8 cores, Android 10,
+Termux, clang 21.1.8) and the torch-free C self-test passes 9/9 there:
+
+| check | result on device |
+|---|---|
+| NEON path selection | `-mcpu=native` probe passes |
+| OpenMP | `libomp` available, parallel enabled |
+| `libbitsandbytes_cpu.so` | 1.2 MB, 24 CPU symbols, 5/5 required exports present |
+| 8-bit quantize / `gemm_8bit` / `gemv_4bit` / `AdamW8bit` | PASS |
+| vector-vs-scalar bit parity (bs 64 vs 32) | PASS |
+| 3-bit + 2-bit dequant, **fused 3-bit GEMM**, **transposed fused 3-bit GEMM** | PASS |
+
+The self-test list grew from 5 to 9 checks on this pass, so the Termux build is now held to the
+same kernel coverage as the Linux build — nothing is stubbed out on Android.
+
+**Two constraints the script now spells out** (they cost real debugging time):
+
+- Termux has **no official aarch64 PyTorch wheel**; the community port (2.11.0, ~35 MB download /
+  ~266 MB installed) works.
+- `build_termux.sh` links **libomp statically**, PyTorch ships its own OpenMP, and loading both in
+  one process aborts with OpenMP `Error #15` → run the `.so` check and the `import torch` check in
+  **separate processes**. (`KMP_DUPLICATE_LIB_OK=TRUE` silences the abort but OpenMP explicitly
+  allows silently wrong results under it, so it must never be used for correctness tests.)
+
+**Not in this release:** CPU-side cross-machine "NVLink" (pipeline stage transport) is still under
+test on the two-machine bench and is deliberately held back; nothing here depends on it.
+
+## What's new in `0.50.2.dev14`
+
+`bitsandbytes.q3bit` (3-bit frozen base + LoRA) is **stable**: frozen public API, formal
+regression suite, 10.94% of fp32 storage, native-vs-torch parity ≤ 4e-7, bit-identical LoRA
+gradients, 30-step convergence test, real-weight reconstruction 0.218–0.272 relative L2.
+2-bit stays experimental. (Full detail in `CHANGELOG.md`.)
 
 ## What's new in `0.50.2.dev13`
 
@@ -438,10 +476,12 @@ reduction 8-bit already gives, and accept the ~2x slower step.
   `BNB_CPU_DISABLE_AVX512=1` to run the AVX2 OpenMP path.
 - **aarch64**: there is no PyPI wheel yet; build from the sdist (`build_linux.sh`) or follow the
   Termux guide [`TERMUX_GUIDE.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/TERMUX_GUIDE.md).
+  Android/Termux is verified on-device since dev15 (`bash build_termux.sh --selftest`, 9/9).
 - **macOS**: no wheel is published and the CPU backend is not tested there; the sdist build may
   work with clang + OpenMP, but treat it as unsupported.
-- 3-bit (and 2-bit dequant-only) is **experimental**: the API and kernels are covered
-  by tests, but there is no long-run quality study yet; treat it as a research feature.
+- 3-bit (`bitsandbytes.q3bit`) is **stable** since dev14 (frozen API + regression suite).
+  2-bit remains **experimental** (dequant-only): kernels are tested, but there is no long-run
+  quality study yet; treat it as a research feature.
 - `torch` must be installed separately as the CPU build (see above).
 
 ## Build from source
@@ -458,7 +498,10 @@ build_manual\build_manual.bat amd         # run inside "x64 Native Tools Command
 
 ### Termux (Android / ARM64)
 
-On-device builds work; there is no aarch64 PyPI wheel, so build from the sdist:
+**Verified on real hardware (dev15):** Huawei nova 5i Pro / Kirin 810 / Android 10 / Termux /
+clang 21.1.8 → `libbitsandbytes_cpu.so` 1.2 MB, 24 CPU symbols, and the torch-free C self-test
+passes **9/9** (including the 3-bit dequant and both fused 3-bit GEMM paths). On-device builds
+work; there is no aarch64 PyPI wheel, so build from the sdist:
 
 ```bash
 pkg update && pkg install -y clang libomp make python
@@ -472,6 +515,12 @@ The script is also what the automated flow uses to build on a phone **driven fro
 — see [`TERMUX_GUIDE.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/TERMUX_GUIDE.md)
 for the phone-side preparation, the ADB/wireless-debugging path, the ARM64 kernel notes and the
 verification matrix.
+
+**Python-side warning (dev15):** `build_termux.sh` links **libomp statically** while the
+community PyTorch port (2.11.0) ships its own OpenMP; loading both in one process aborts with
+OpenMP `Error #15`. Run the `.so` check and the `import torch` check in **separate processes**
+(`termux_check.py` / `torch_part.py`). `KMP_DUPLICATE_LIB_OK=TRUE` suppresses the abort but
+OpenMP explicitly allows silently wrong results under it — do not use it for correctness tests.
 
 Two special wheel builds used by this project are documented in
 [`docs_cpu/WHEEL_PLATFORM_NOTES.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/docs_cpu/WHEEL_PLATFORM_NOTES.md):
@@ -500,6 +549,7 @@ The long-form docs live in the repository (`bitsandbytes/docs_cpu/`, Chinese and
 - [`TECHNICAL_GUIDE.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/docs_cpu/TECHNICAL_GUIDE.md) — kernel architecture (AVX2/NEON paths, layouts, sync rules)
 - [`EPYC_VALIDATION.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/docs_cpu/EPYC_VALIDATION.md) — real AVX-512/BF16 machine validation
 - [`ISA_MATRIX.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/docs_cpu/ISA_MATRIX.md) — x86 AVX2/generic/AVX-512 + aarch64 test matrix
+- [`TERMUX.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/docs_cpu/TERMUX.md) / `TERMUX_EN.md` — Android/ARM64 build, on-device verification matrix (9/9), what not to expect
 - [`WHEEL_PLATFORM_NOTES.md`](https://github.com/Ganyvnanoaa09-0906/bitsandbytes-CPU/blob/HEAD/bitsandbytes/docs_cpu/WHEEL_PLATFORM_NOTES.md) — which wheel runs where, and why
 
 ## Video on CPU (verified)

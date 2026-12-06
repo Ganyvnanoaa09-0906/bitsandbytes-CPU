@@ -90,6 +90,13 @@ cd ~/bitsandbytes && bash build_termux.sh --selftest
 
 **2026-10-18 回归**：aarch64 交叉编译 + 静态 ARM64 自检在 `qemu-aarch64` 下 **5/5 PASS**；同轮发现并修复一处 ARM64 编译阻断（fused RMSNorm 的 `_mm_sfence()` 未加架构守卫）。x86 的 AVX-512 / generic 产物与 Termux 无关，ARM64 始终使用常规 `.so`。
 
+**2026-12-06 真机验证（dev15）**：在 HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9 PASS**（含 3-bit dequant 与两条 fused 3-bit GEMM），与 Linux 构建同一套内核覆盖。实测训练速度供参考：5.15M 参数的 AR 小模型在手机上 **0.30 步/s**（3.31 s/步，约为 6 核笔记本的 0.30 倍），这也是下面"不建议在手机上训练"的另一条硬理由。
+
+**Python 侧的两个约束（dev15 已写入脚本尾部提示）**：
+
+1. Termux **没有官方 aarch64 PyTorch wheel**；社区移植版 2.11.0（约 35 MB 下载 / 266 MB 安装）可用。
+2. `build_termux.sh` **静态链接 libomp**，而 PyTorch 自带另一份 OpenMP ⇒ 同一进程加载两者会触发 OpenMP `Error #15` 直接 abort。**必须分进程**（一个只加载 `.so`、一个只 `import torch`）；`KMP_DUPLICATE_LIB_OK=TRUE` 虽能压掉 abort，但 OpenMP 文档明确允许它带来**静默的错误结果**，因此数值正确性测试不得在该开关下运行。
+
 > ## ⚠️ 风险声明：不建议在手机上训练
 >
 > Termux 支持**已经实现并在真机（HUAWEI nova 5i Pro）上通过测试**，但**不推荐在 Termux 上训练或微调模型**。
@@ -107,7 +114,8 @@ cd ~/bitsandbytes && bash build_termux.sh --selftest
 >
 > **继续使用即视为您已同意上述全部风险。**
 >
-> 相关测试数据见 [技术文档](TECHNICAL_GUIDE.md) 与 [技术报告](TECH_REPORT.md)；Termux 专项说明见仓库根的 `TERMUX_GUIDE.md`。
+> 相关测试数据见 [技术文档](TECHNICAL_GUIDE.md) 与 [技术报告](TECH_REPORT.md)；Termux 专项说明见
+> [TERMUX.md](TERMUX.md)（构建/真机验证矩阵/性能实测/排错）与仓库根的 `TERMUX_GUIDE.md`（ADB 自动化细节）。
 
 ---
 
@@ -470,6 +478,8 @@ py -3.11 scripts/igpu/igpu_fp16_tune.py              :: fp16 纯运算调参（n
 ⚠️ **状态：实验性，尚未接入训练/推理主路径**，也没有随 wheel 发布 Python API；把它当
 "测量与验证工具"用。它与 §4.8 的 DirectML 执行器是两条不同的路（DirectML 仅 Windows，
 OpenCL 跨平台），结论不能混用。
+
+**dev15 状态**：仍未接入 Python。接线需要三步：①在 `bitsandbytes/_ops.py` 用 `torch.library.define` 定义 `gemv_fp16w` 算子；②注册 CPU kernel，经 ctypes 调 `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`；③在 `functional.py` 加公开 API + 单测。C 侧（含三条导出）已经完备，纯属缺一层 Python 包装。
 
 ### 4.12 4-bit 优化器（AdamW4bit：状态再减半）
 
@@ -1052,3 +1062,22 @@ winfr D: E:\recovered /extensive /n *
 - **4-bit CPU 路径**：9 项可用性审计修复（未量化层给出可操作的报错、prequantized/checkpoint 往返、
   OMP_NUM_THREADS 与 torch 线程的关系）。
 - **实验归档**：`exp/ue8m0/` 记录 MX power-of-two 块缩放的负结果（CPU 上不划算）。
+
+---
+
+## 12. dev13 / dev14 / dev15 变更摘要（2026-12）
+
+**dev13（2026-11 末）**
+
+- **Windows 构建恢复 4-bit 优化器符号**，并把 `dumpbin /exports` 断言写进构建流程：缺任何一个必需符号直接让构建失败（dev12 曾静默缺失 `coptimizer_update_4bit_blockwise_cpu`，导致 `AdamW4bit` 退化为纯 torch 路径）。`AdamW4bit` 也不再静默回退，改为抛 `RuntimeWarning`。
+- **iGPU/OpenCL**：arena 分块上限按 `CL_DEVICE_MAX_MEM_ALLOC_SIZE` 的 0.9 倍裁剪（单次分配上限低于 3.9 GB 的设备不再首次分配即失败）；SD1.5 VAE/UNet 收益边界实测（VAE 只在单帧 ≤256×256 划算；64×64 UNet 朴素整链 ~31.7 s vs CPU ~4.5 s）；**分段混合执行 0.82×**（全 CPU 1672.8 ms → 1368.4 ms），优于两端极值（全 iGPU 0.91×）。
+
+**dev14（2026-12-03）**
+
+- **`bitsandbytes.q3bit` 转正为 stable**：公开 API 冻结 + 正式回归套件；存储为 fp32 的 **10.94%**（0.4375 B/weight）；原生 vs 纯 torch 一致性 ≤ 4e-7；fused GEMM vs 反量化后 matmul ≤ 4e-7；LoRA-A / LoRA-B / 输入梯度与反量化参考**逐位一致**；30 步收敛测试；真实权重重建相对误差 0.218-0.272。2-bit 仍为 experimental。
+
+**dev15（2026-12-06）**
+
+- **Android/Termux 成为受支持目标并真机验证**：HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9**（含 3-bit dequant 与两条 fused 3-bit GEMM）；自检项由 5 项扩到 9 项，与 `build_linux.sh` 对齐，Android 上没有被裁剪或 stub 掉的内核。
+- **脚本尾部写明两个 Python 侧约束**：①Termux 无官方 aarch64 torch wheel（社区移植 2.11.0 可用）；②`build_termux.sh` 静态链接 libomp 而 PyTorch 自带 OpenMP，同进程加载触发 `Error #15` ⇒ 必须分进程；`KMP_DUPLICATE_LIB_OK=TRUE` 不得用于数值正确性测试。
+- **跨机 "CPU NVLink"（流水线阶段传输）暂不发布**：两台机器上的实验已跑通（1.67× 吞吐），按计划延后到双机长期验证后再合并；本版其余能力不依赖它。

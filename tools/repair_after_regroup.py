@@ -15,7 +15,7 @@ import subprocess
 
 ROOT = r'D:\work\bitsandbytes-CPU'
 BASE = 'cdd168fd'
-MAP_FILE = os.path.join(ROOT, 'docs_cpu', 'SCRIPT_MAP.md')
+MAP_FILE = os.path.join(ROOT, 'bitsandbytes', 'docs_cpu', 'SCRIPT_MAP.md')
 SKIP = 'bitsandbytes/'
 
 

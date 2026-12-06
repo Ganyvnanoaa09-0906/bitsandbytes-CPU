@@ -524,7 +524,7 @@ SECTIONS = [
              "        ...",
          ], PY),
     ]),
-    ("q3bit", "3-bit frozen base + LoRA (experimental)", [
+    ("q3bit", "3-bit frozen base + LoRA (stable)", [
         ("quantize_3bit(w, block=64)",
          "returns (packed uint8, absmax): blockwise symmetric 3-bit codes, 3 bytes per 8 "
          "weights; the layout is the one the C kernels use", [
@@ -564,9 +564,37 @@ SECTIONS = [
          ], PY),
         ("convert_linears_3bit(model, lora_r=8)",
          "replaces every nn.Linear in place and returns the count; lm_head stays fp32", []),
-        ("experimental / portability",
-         "since dev9 the Windows wheel ships a CI-built MSVC DLL; older wheels use the pure-torch "
-         "fallback, while the dev9 Windows and Linux wheels use the native kernels", []),
+        ("pack_3bit(codes) / unpack_3bit(packed, block)",
+         "low-level code packing: 8 codes into 3 bytes (block % 8 == 0); only needed when you "
+         "build packed tensors yourself -- quantize_3bit does it for you", []),
+        ("gemm_3bit_transposed(dy, packed, absmax, block=64)",
+         "the backward path: dy @ dequant(B). QuantLinear3bit's autograd uses it, so a custom "
+         "LoRA head should too; K % block must be 0 on the native path", []),
+        ("quantize_2bit(w, block=64) / dequantize_2bit(...)",
+         "experimental 2-bit variant: same call shape, less memory, more error; dequant-only "
+         "kernels, no 2-bit GEMM", []),
+        ("native_available()",
+         "True when the loaded library exports the 2/3-bit kernels. BNB_Q3BIT_FORCE_TORCH=1 "
+         "forces the pure-torch path (same numbers, slower) -- use it to tell an accuracy "
+         "problem apart from a kernel problem", []),
+        ("mixed-precision recipe (measured, Qwen3-1.7B)",
+         "down_proj is the main source of 3-bit damage: all-3bit starts +9.05 nats worse on "
+         "eval, while skip_names=('lm_head', 'down_proj') gives +0.87 and a 300-step final of "
+         "2.666 (vs 3.338 for all-3bit); RSS 8.03 -> 4.14 GB", [
+             "from bitsandbytes import q3bit",
+             "n = q3bit.convert_linears_3bit(model, block=16, lora_r=8,",
+             "                               skip_names=('lm_head', 'down_proj'))",
+         ]),
+        ("known issue: native dequant can crash a long single process (Windows)",
+         "a single 300-step process can hit 0xC0000005 (VCRUNTIME, usually step 90-160; a "
+         "torch optimizer does not avoid it). Chunked runs complete 300 steps "
+         "(--save-every 75 --resume <ckpt> x4), or set BNB_Q3BIT_FORCE_TORCH=1 to stay on the "
+         "torch path", []),
+        ("platforms",
+         "Windows (x86_64, MSVC DLL -- CI-built since dev9; older wheels fall back to pure "
+         "torch) | Linux (x86_64 / aarch64) | Android/Termux aarch64 since dev15: "
+         "build_termux.sh compiles the 3-bit kernels and the torch-free self-test "
+         "passes 9/9 on a real phone (see docs_cpu/TERMUX.md)", []),
     ]),
     ("layers", "Reference: bitsandbytes.nn", [
         ("Linear4bit(input_features, output_features, bias=True, compute_dtype=None,\n"

@@ -646,16 +646,27 @@ MSVC `/TP /we4556`, measured 4/4 PASS with exit code 0; Linux side:
    4/4, end-to-end PASS) show the recovery is **byte-exact**, not merely "produces files".
 - **Cross-platform**: Windows/Linux (x86_64/aarch64) build + torch-free self-test ready.
 
-**Outlook**:
-1. Add an int8 GEMM **training** kernel for AVX2 (so 8-bit weight training is truly
-   viable, not just dequant);
-2. Systematic evaluation of 8-bit quantization's long-training accuracy;
+**Outlook (updated 2026-12-06)**:
+
+Landed:
+- ✓ 3-bit (`bitsandbytes.q3bit`) promoted to **stable** (dev14: frozen API + regression suite);
+- ✓ Android/Termux is a supported target, verified on real hardware (dev15: Kirin 810,
+  `.so` 1.2 MB, 24 CPU symbols, torch-free self-test **9/9** including both fused 3-bit GEMM
+  paths — same kernel coverage as Linux);
+- ✓ iGPU offload's negative result is settled empirically (R5 Vega 6 / i5 R5 M240 both lose to
+  the same-generation CPU).
+
+Still open (priority order):
+1. Add an int8 GEMM **training** kernel for AVX2 (so 8-bit weight training is truly viable,
+   not just dequant);
+2. Systematic **long-training accuracy** evaluation for 8-bit / 3-bit quantization (q3bit only
+   has a 30-step convergence test today; 2-bit remains experimental with no long-run study);
 3. Video models (Wan/CogVideoX/…) LoRA training on pure CPU;
-4. Hybrid compute (offload to a low-end GPU with dedicated VRAM) — **note**: we only
-   measured machines with no discrete GPU. iGPU (shared-memory) offload measured
-   **negative** here (R5 AMD + i5 AMD R5 M240 are both slower than same-gen CPU), so
-   it is **not recommended**; this direction only applies to real low-end cards with
-   dedicated VRAM and needs separate hardware to validate.
+4. Cross-machine "CPU NVLink" (pipeline stage transport): the two-machine experiment already
+   works (**1.67× throughput** measured) but is **deliberately unreleased** until it has been
+   validated over a longer window; nothing else in this report depends on it;
+5. Offload to a real **discrete** low-end GPU needs separate hardware to validate (the
+   shared-memory iGPU path is a settled negative — do not revisit it).
 
 **Video generation (AnimateDiff) adaptation measured + high-res path + training support (this addendum)**
 

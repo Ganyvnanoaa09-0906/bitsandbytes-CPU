@@ -296,6 +296,11 @@ cache line 已经被读过，普通 store 只是标脏，NT 反而强制刷出 �
 ```
 ★ 记录这一条的目的：**不要让读者以为它已经能用** —— 已导出 ≠ 已接线。
 
+**dev15 状态**：仍未接入 Python。接线需要三步：①在 `bitsandbytes/_ops.py` 用
+`torch.library.define` 定义 `gemv_fp16w` 算子；②注册 CPU kernel，经 ctypes 调
+`cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`；③在 `functional.py` 加公开 API + 单测。
+C 侧（含三条导出）已经完备，纯属缺一层 Python 包装。
+
 #### 复跑这些数字
 
 ```bat

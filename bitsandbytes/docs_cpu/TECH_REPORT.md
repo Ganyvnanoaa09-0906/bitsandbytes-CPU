@@ -214,6 +214,8 @@ RMSNorm + SwiGLU + 残差       +5.5%（保守） ~ +7.1%（中位）
 GEMV/GEMM，权重流量减半而 fp32 FMA 吞吐不变）在 C 侧已实现、已导出、已编进 DLL，
 但 **Python 侧没有调用点** —— 已导出 ≠ 已接线，详见 `TECHNICAL_GUIDE.md` §3.5.2。
 
+**dev15 状态**：仍未接入 Python。接线需要三步：①在 `bitsandbytes/_ops.py` 用 `torch.library.define` 定义 `gemv_fp16w` 算子；②注册 CPU kernel，经 ctypes 调 `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`；③在 `functional.py` 加公开 API + 单测。C 侧（含三条导出）已经完备，纯属缺一层 Python 包装。
+
 使用方式（`fused_cpu` 显式调用与 `enable_fused` 一键接线）、参数约定与完整边界表见
 [`QUICKSTART.md`](QUICKSTART.md) §4.9；C 侧签名与实现细节见
 [`TECHNICAL_GUIDE.md`](TECHNICAL_GUIDE.md) §3.5.2。
@@ -583,16 +585,27 @@ Linux 侧 `bash build_linux.sh --selftest`，仅差编译链差异）。
   fp32 + 控制激活，而非降基座权重精度。
 - **负面结论明确**：AVX2 上 bf16 禁用；基座权重 8bit/bf16 存储**全量训练**负收益（但真量化
   存储 + LSQ 只学标度可用于压缩内存，见 §3.5）。
-- **跨平台**：Windows/Linux（x86_64/aarch64）构建 + torch-free 自检已备。
+- **跨平台**：Windows/Linux（x86_64/aarch64）构建 + torch-free 自检已备；
+  **Android/Termux 已在真机验证（dev15）**：Kirin 810 / clang 21.1.8，`.so` 1.2 MB、
+  24 个 CPU 符号、C 层自检 **9/9 通过**（含 3-bit dequant 与两条 fused 3-bit GEMM），
+  与 Linux 构建同一套内核覆盖。
 
-**展望**：
+**展望（2026-12-06 更新）**：
+
+已落地：
+- ✓ 3-bit（`bitsandbytes.q3bit`）转正为 **stable**（dev14：冻结 API + 回归套件）；
+- ✓ Android/Termux 成为受支持目标并真机验证（dev15）；
+- ✓ iGPU offload 的负收益结论已用实测定性（R5 Vega 6 / i5 M240，均打不过同代 CPU）。
+
+仍在待办（按优先级）：
 1. 为 AVX2 补 int8 GEMM **训练**内核（让 8bit 权重量化训练真正可行，而非仅 dequant）；
-2. 8bit 量化对长程训练精度的系统评估；
+2. 8bit / 3-bit 量化对**长程训练精度**的系统评估（目前 q3bit 只有 30 步收敛测试，
+   2-bit 仍是 experimental 且无长跑质量研究）；
 3. 视频模型（Wan/CogVideoX/…）在纯 CPU 的 LoRA 训练；
-4. 混合计算（offload 到具备独立显存的低端 GPU）——**注意**：我们仅在无独显机型实测，
-   核显（iGPU，共享内存）offload 已实测为负收益（R5 AMD + i5 R5 M240 均打不过
-   同代 CPU），**不建议**；此方向仅对真正带独立显存的低端 GPU 卡有意义，需另配
-   设备验证。
+4. 跨机"CPU NVLink"（流水线阶段传输）：**已在两台机器上跑通实验（1.67× 吞吐）但暂不发布**，
+   待双机长期验证后再合并；本报告其余结论不依赖它；
+5. 带**独立显存**的低端 GPU offload 需另配设备验证（iGPU 共享显存路径已判定负收益，
+   不要再走）。
 
 **视频生成（AnimateDiff）适配实测 + 高分辨率优化路径 + 训练支持（本次补充）**
 

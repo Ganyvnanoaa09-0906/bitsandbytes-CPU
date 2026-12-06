@@ -131,6 +131,25 @@ bash build_termux.sh --selftest
 | MSVC / AVX2 | **PASS** | AVX2 分派 == 标量，逐位一致 |
 | clang / NEON | **PASS** | NEON 分派 == 标量，逐位一致 |
 
+### dev15 真机验证记录（2026-12-06）
+
+自检已从 5 项扩到 **9 项**（与 `build_linux.sh` 对齐），并在真实手机上跑通：
+
+```
+设备：华为 nova 5i Pro（SPN-AL00，SoC "orlando" = Kirin 810），Android 10，8 核，7.9 GB RAM
+工具链：Termux clang 21.1.8（target aarch64-unknown-linux-android24）+ libomp
+构建：bitsandbytes/libbitsandbytes_cpu.so 1.2 MB ｜ NEON -mcpu=native 探测通过
+符号：5/5 必需导出存在 ｜ CPU 相关符号总数 24
+自检：9/9 PASS（新增 3-bit dequant / 2-bit dequant / fused 3-bit GEMM / transposed fused 3-bit GEMM）
+```
+
+**Python 侧的两个真实约束**（dev15 写入脚本尾部提示）：
+1. Termux **没有官方 aarch64 PyTorch wheel**；社区移植版 2.11.0（下载约 35 MB / 安装约 266 MB）可用；
+2. `build_termux.sh` **静态链接 libomp**，而 PyTorch 自带另一份 OpenMP ⇒ 同进程加载两者会
+   触发 OpenMP `Error #15` 直接 abort。**必须分进程**（`termux_check.py` 只加载 `.so`、
+   `torch_part.py` 只 `import torch`）。`KMP_DUPLICATE_LIB_OK=TRUE` 能压掉 abort，但 OpenMP
+   文档明确允许它带来**静默的错误结果** ⇒ 数值正确性测试不得在该开关下运行。
+
 > ⚠️ 第 5 项的**第一版判据是错的**，被 MSVC 当场抓住（128/128 不一致、最大差 1.46）：
 > 那一版只让**缩放值的集合**重复出现，却让一个布局每行 3 个 scale、另一个每行 6 个，
 > 于是**逐 k 的 scale 序列不同** ⇒ 两次调用本是不同的算式。

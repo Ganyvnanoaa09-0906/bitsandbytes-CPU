@@ -9,10 +9,11 @@ The fast path is pure CPU (fp32 + oneDNN + fused bnb kernels); the experimental 
 (`gt1030/`, DirectML/CLBlast) and other offload experiments are kept for the record — they only
 pay off in narrow workloads (see the technical report for the measured pros and cons).
 
-**PyPI: [`bitsandbytes-cpu-fork`](https://pypi.org/project/bitsandbytes-cpu-fork/) · current
-release `0.50.2.dev12`.**
+**PyPI: [`bitsandbytes-cpu-fork`](https://pypi.org/project/bitsandbytes-cpu-fork/) · latest published
+release `0.50.2.dev12`; this branch is at `0.50.2.dev15` (dev13–dev15 are branch builds, not yet on PyPI).**
 
-> Release artifacts are built from tag `v0.50.2.dev12-cpu`; this default branch may lag behind the release tag.
+> Release artifacts are built from a `v0.50.2.devNN-cpu` tag; this default branch may lag behind the
+> newest release tag. `0.50.2.dev15` adds verified Android/Termux support (see the changelog).
 
 ## Highlights
 
@@ -123,6 +124,14 @@ The package README covers the full API, platform matrix, limitations and changel
 | `docs_cpu/` (inside `bitsandbytes/`) | QUICKSTART, API reference, technical guide, EPYC validation, ISA matrix, wheel platform notes — Chinese and English |
 | `D:\work\research\CPU_FORGE_TECHNICAL_REPORT.md` | the full technical report (outside this repo) |
 
+**What is deliberately *not* in this repository** (dev15 cleanup): working material — session
+reports, hand-off briefs, status snapshots, one-off probe scripts and experiment logs — lives on
+the author's machine only. `.gitignore` names these files explicitly so they cannot silently
+return, and the internal memos are archived outside the repository (`research/repo_notes/`).
+Numbers quoted in the changelog are backed by `bench_results/` or the technical report, never by
+a session note. The repository root now holds 18 tracked entries (product, docs, build and
+self-test scripts) instead of 103.
+
 ## Video on CPU: what is verified
 
 Measured on the 6-core reference laptop (R5-4500U, no dGPU):
@@ -185,16 +194,24 @@ bash arm64_selftest.sh
 | `0.50.2.dev8` | restored `AdamW4bit` (1.031 B of state/param, scalar kernel + torch fallback) + new `bitsandbytes.q3bit` API (blockwise 3-bit quant/dequant/fused GEMM, `QuantLinear3bit` frozen 3-bit base + LoRA, `convert_linears_3bit`) |
 | `0.50.2.dev9` | Windows native kernels (CI-built MSVC DLL now exports the 4-bit optimizer + 2/3-bit symbols), q3bit real-model validation on Qwen3-1.7B, iGPU causal-LM double-shift fix (package v0.1.2) |
 | `0.50.2.dev10` | NTFS recovery toolkit (`sector_carve` / `mft_recover`, CLI + GUI, selftests); video E2E pipeline (generation/training, LCM & motion diagnostics); AVX2 4-bit GEMV fixes (FP4 codebook, lazy-init race, non-divisible blocksize) |
-| `0.50.2.dev12` | **description sync + audit fixes**: PyPI/README now carry the verified video results (43 frames 257.0 vs 280.9 s, per-frame PSNR 73.2 dB; training loop-only); 4-bit CPU usability audit fixes (9 issues); `exp/ue8m0/` negative-result archive |
 | `0.50.2.dev11` | **NT-store fast paths** (4-bit dequant above 16 MiB: 1.7–2.0× at 32–64 MB; RMSNorm by total footprint); **byte-reproducible sdist** + identity gate that audits the uploaded bytes (2-DLL policy, 20 adversarial cases) and a docs gate requiring all six ZH/EN docs; 5 reproducible CPU audio benches; 6 video perf fixes; 3 AR fixes; repo regrouping; BOM strip |
+| `0.50.2.dev12` | **description sync + audit fixes**: PyPI/README now carry the verified video results (43 frames 257.0 vs 280.9 s, per-frame PSNR 73.2 dB; training loop-only); 4-bit CPU usability audit fixes (9 issues); `exp/ue8m0/` negative-result archive |
+| `0.50.2.dev13` | 4-bit optimizer symbol restored in the Windows build + export-symbol gate that fails the build when it is missing; iGPU/OpenCL arena clamp, SD1.5 VAE/UNet envelopes, segmented hybrid execution (0.82×) |
+| `0.50.2.dev14` | **`bitsandbytes.q3bit` promoted to stable**: frozen API, formal regression suite, 10.94% of fp32 storage, native-vs-torch parity ≤ 4e-7, bit-identical LoRA grads; 2-bit stays experimental |
+| `0.50.2.dev15` | **Android/Termux is a supported target, verified on real hardware** (Kirin 810 / clang 21.1.8): `build_termux.sh` → 1.2 MB `.so`, 24 CPU symbols, torch-free self-test **9/9** including both fused 3-bit GEMM paths; documents the libomp/PyTorch `Error #15` split-process rule. CPU-side cross-machine "NVLink" is deliberately held back |
 
 ## Known limitations
 
 - CPU only: CUDA/ROCm/XPU kernels are not built and no GPU is used.
-- Windows DLL predates the experimental 2/3-bit kernels (those symbols are Linux-only for now).
+- Windows DLL: since dev9 it ships the 2/3-bit dequant/GEMM and (from dev13) the 4-bit optimizer
+  symbols, and the build **fails** if a required symbol is missing — the old "Windows DLL predates
+  the 2/3-bit kernels" limitation no longer applies.
 - On the manylinux_2_17 wheel the AVX-512 `.so` is single-threaded; use
   `BNB_CPU_DISABLE_AVX512=1` on AVX-512 machines to run the AVX2 OpenMP path.
-- 2/3-bit quantisation ships a Python API (`bitsandbytes.q3bit`) but remains a research prototype; the native 2/3-bit kernels are Linux-only for now.
+- 3-bit quantization (`bitsandbytes.q3bit`) is **stable** (frozen API + regression suite) since
+  dev14; 2-bit (dequant-only) remains experimental with no long-run quality study.
+- aarch64 has no PyPI wheel: build from the sdist, or on Android follow `TERMUX_GUIDE.md` —
+  Termux builds are verified on-device since dev15.
 - The iGPU/DirectML path is experimental and workload-dependent; the pure-CPU path is the
   supported one.
 
