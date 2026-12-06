@@ -42,9 +42,24 @@ Android 10, Termux, clang 21.1.8) and the full torch-free C self-test passes the
     documentation explicitly allows silently wrong results under it, so it must not be
     used for numerical correctness tests.
 
+#### Aligned with upstream (2026-12-03)
+
+* **Minimum PyTorch raised to 2.6**, matching upstream bitsandbytes main (PR #2171), which
+  removed its own `<2.6` compatibility paths on the same day. The package **warns instead of
+  failing** on 2.4/2.5 — those versions still import and run, but they are no longer part of the
+  tested matrix, and a pinned environment keeps working. Stated in the README, QUICKSTART
+  (ZH/EN), the install section and `bitsandbytes-cpu help` (which regenerates `API_REFERENCE*`).
+* **Positioning stated explicitly** in the repository README (§ *Why this fork*): upstream now
+  optimises CPU *operators* (1.1–20× on blockwise quantise/dequantise since 0.50.0) and ships
+  CPU optimizers, so "it runs on CPU" is no longer by itself a differentiator. This fork's
+  moat is the *training stack* — fused GDN / RMSNorm / SwiGLU, **3-bit frozen base + LoRA
+  (stable)**, the **4-bit optimizer** (1.031 B/param), the disk balancer and the concurrency
+  planner — plus the experimental CPU-side cross-machine stage link and the Termux/Android
+  target. Written down so the claim stays honest as upstream closes the operator gap.
+
 #### Not in this release
 
-* **CPU-side "NVLink" (cross-machine pipeline/stage transport)** is still under test and
+* **Rivet** (cross-machine pipeline/stage transport; previously described as a CPU-side "NVLink", renamed because NVLink is NVIDIA hardware while this is a plain-NIC link) is still under test and
   is deliberately held back. It will land after validation on the two-machine bench
   (laptop + desktop). Nothing in this release depends on it.
 

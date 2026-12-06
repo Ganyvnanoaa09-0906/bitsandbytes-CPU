@@ -32,7 +32,7 @@ Markdown 版本由同一份表格生成，即 [`API_REFERENCE.md`](API_REFERENCE
 | 组件 | 用途 | 安装方式 |
 |---|---|---|
 | Python 3.11 | 运行环境 | 官方安装包 |
-| PyTorch（CPU 版本） | 张量计算核心 | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
+| PyTorch **≥ 2.6**（CPU 版本） | 张量计算核心 | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | 本项目 | 训练加速与内存优化 | 见「2. 编译」 |
 
 > 注意：本环境无 NVIDIA 显卡，请安装 PyTorch 的 **CPU 版本**。若您使用 GPU 环境，本项目并非为 GPU 场景设计，不推荐使用。
@@ -1080,4 +1080,4 @@ winfr D: E:\recovered /extensive /n *
 
 - **Android/Termux 成为受支持目标并真机验证**：HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9**（含 3-bit dequant 与两条 fused 3-bit GEMM）；自检项由 5 项扩到 9 项，与 `build_linux.sh` 对齐，Android 上没有被裁剪或 stub 掉的内核。
 - **脚本尾部写明两个 Python 侧约束**：①Termux 无官方 aarch64 torch wheel（社区移植 2.11.0 可用）；②`build_termux.sh` 静态链接 libomp 而 PyTorch 自带 OpenMP，同进程加载触发 `Error #15` ⇒ 必须分进程；`KMP_DUPLICATE_LIB_OK=TRUE` 不得用于数值正确性测试。
-- **跨机 "CPU NVLink"（流水线阶段传输）暂不发布**：两台机器上的实验已跑通（1.67× 吞吐），按计划延后到双机长期验证后再合并；本版其余能力不依赖它。
+- **跨机链路 Rivet 暂不发布**（流水线阶段传输，原表述 "CPU NVLink"）：两台机器上的实验已跑通（1.67× 吞吐），按计划延后到双机长期验证后再合并；本版其余能力不依赖它。

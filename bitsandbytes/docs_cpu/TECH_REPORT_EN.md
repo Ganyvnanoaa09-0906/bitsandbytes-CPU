@@ -662,7 +662,7 @@ Still open (priority order):
 2. Systematic **long-training accuracy** evaluation for 8-bit / 3-bit quantization (q3bit only
    has a 30-step convergence test today; 2-bit remains experimental with no long-run study);
 3. Video models (Wan/CogVideoX/…) LoRA training on pure CPU;
-4. Cross-machine "CPU NVLink" (pipeline stage transport): the two-machine experiment already
+4. Cross-machine Rivet (pipeline stage transport; previously "CPU NVLink"): the two-machine experiment already
    works (**1.67× throughput** measured) but is **deliberately unreleased** until it has been
    validated over a longer window; nothing else in this report depends on it;
 5. Offload to a real **discrete** low-end GPU needs separate hardware to validate (the

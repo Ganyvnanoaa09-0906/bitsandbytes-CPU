@@ -40,7 +40,7 @@ same kernel coverage as the Linux build — nothing is stubbed out on Android.
   **separate processes**. (`KMP_DUPLICATE_LIB_OK=TRUE` silences the abort but OpenMP explicitly
   allows silently wrong results under it, so it must never be used for correctness tests.)
 
-**Not in this release:** CPU-side cross-machine "NVLink" (pipeline stage transport) is still under
+**Not in this release:** CPU-side cross-machine **Rivet** link (pipeline stage transport; previously "CPU NVLink") is still under
 test on the two-machine bench and is deliberately held back; nothing here depends on it.
 
 ## What's new in `0.50.2.dev14`
@@ -117,7 +117,9 @@ pip uninstall -y bitsandbytes
 pip install bitsandbytes-cpu-fork
 ```
 
-Requirements: Python ≥ 3.10 (64-bit), PyTorch ≥ 2.0 CPU build, x86-64 with AVX2 (a generic
+Requirements: Python ≥ 3.10 (64-bit), PyTorch ≥ 2.6 CPU build (2.4/2.5 import and run but are
+untested — the package emits a `RuntimeWarning` below 2.6; upstream raised its own floor to 2.6 on
+2026-12-03), x86-64 with AVX2 (a generic
 SSE2 fallback is shipped) or ARM64 with NEON, Windows 10/11 or Linux glibc ≥ 2.17.
 
 ### Wheels and platform support (dev7)

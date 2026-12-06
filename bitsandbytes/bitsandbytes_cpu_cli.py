@@ -101,6 +101,10 @@ SECTIONS = [
          "runs a 4-bit layer, an 8-bit optimizer step and the GDN kernel; exit 1 on failure",
          [], SH),
         ("bitsandbytes-cpu version", "package, python, torch, platform", [], SH),
+        ("torch version floor",
+         "torch >= 2.6 (CPU build), the same floor upstream bitsandbytes adopted on "
+         "2026-12-03. 2.4/2.5 still import and run but are untested: the package emits a "
+         "RuntimeWarning below 2.6 instead of failing, so a pinned environment keeps working", []),
         ("import bitsandbytes on a CPU host",
          "succeeds with no CUDA anywhere; the library loads on first kernel use", [
              "import bitsandbytes as bnb",

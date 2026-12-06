@@ -47,7 +47,7 @@ large-model fine-tuning and reducing memory usage.
 | Component | Purpose | Installation |
 |---|---|---|
 | Python 3.11 | runtime environment | official installer |
-| PyTorch (CPU build) | tensor computation core | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
+| PyTorch **>= 2.6** (CPU build) | tensor computation core | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | This project | training acceleration & memory optimization | see "2. Build" |
 
 > Note: this environment has no NVIDIA GPU, so install the **CPU** build of PyTorch.
@@ -1163,4 +1163,4 @@ winfr D: E:\recovered /extensive /n *
 
 - **Android/Termux is a supported target, verified on real hardware**: `bash build_termux.sh --selftest` passes first try on a HUAWEI nova 5i Pro (Kirin 810 / Android 10 / Termux / clang 21.1.8) - `.so` 1.2 MB, 24 CPU symbols, C self-test **9/9** (3-bit dequant and both fused 3-bit GEMM paths included). The self-test grew from 5 to 9 checks, matching `build_linux.sh`: nothing is trimmed or stubbed out on Android.
 - **Two Python-side constraints are now stated in the script footer**: (1) Termux has no official aarch64 torch wheel (community port 2.11.0 works); (2) `build_termux.sh` links libomp statically while PyTorch ships its own OpenMP, so loading both in one process aborts with `Error #15` - use separate processes, and never use `KMP_DUPLICATE_LIB_OK=TRUE` for correctness tests.
-- **Cross-machine "CPU NVLink" (pipeline stage transport) is deliberately unreleased**: the two-machine experiment works (1.67x throughput) but ships only after longer validation; nothing in this release depends on it.
+- **Cross-machine Rivet is deliberately unreleased** (pipeline stage transport; previously "CPU NVLink"): the two-machine experiment works (1.67x throughput) but ships only after longer validation; nothing in this release depends on it.

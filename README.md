@@ -31,13 +31,34 @@ release `0.50.2.dev12`; this branch is at `0.50.2.dev15` (dev13–dev15 are bran
 - **Reproducible releases** — normalized sdist is byte-identical across two clean builds, and
   the identity gate audits the uploaded bytes (2-DLL policy, sha256-only).
 
+## Why this fork (and what upstream is not doing)
+
+Upstream bitsandbytes has moved onto CPU *operators* since 0.50.0 — blockwise quantise/dequantise
+are 1.1–20× faster on x86-64/ARM64, and 8-bit CPU optimizers landed upstream. **"It runs on a CPU"
+is therefore no longer a differentiator on its own.** This fork's claim is narrower and it is
+better to state it than to imply otherwise:
+
+| this fork provides | upstream |
+|---|---|
+| a **CPU training stack**: fused GDN (Qwen3-Next linear attention), fused RMSNorm/SwiGLU with NT-store paths, `gemm_8bit`, fused 8-bit optimizer kernels | CUDA/ROCm/MPS kernels; CPU operators only |
+| **3-bit frozen base + LoRA** (`bitsandbytes.q3bit`, stable since dev14, 10.94% of fp32) | 4/8-bit layers, no 3-bit training path |
+| **4-bit optimizer** (1.031 B of state per parameter, ≈7.9× less than AdamW) | 8-bit CPU optimizer |
+| disk balancer (cold parameters to SSD), concurrency planner / `tune_threads`, EFST frozen-expert + expert LoRA | — |
+| **Termux / Android ARM64** build verified on device, and 2/3-bit CPU kernels in the torch-free self-test | Windows-ARM64 CPU wheels, no Android target |
+| an experimental **CPU-side cross-machine stage link** for pipeline parallelism (see the roadmap note) | CUDA NVLink / distributed backends need GPUs |
+| research archives that keep negative results (iGPU offload, int8 video, ue8m0) | — |
+
+The operator gap will keep narrowing upstream; the training-layer pieces above and the
+cross-machine link are where this fork intends to stay useful.
+
 ## Install
 
 `torch` is deliberately not a dependency (the PyPI `torch` name is the CUDA build). Install the
-CPU build first:
+CPU build first — **torch 2.6 or newer**, the same floor upstream adopted on 2026-12-03; the
+package emits a `RuntimeWarning` on 2.4/2.5, which still run but are untested:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -U torch --index-url https://download.pytorch.org/whl/cpu   # >= 2.6
 pip install bitsandbytes-cpu-fork        # import name is still `import bitsandbytes as bnb`
 ```
 
