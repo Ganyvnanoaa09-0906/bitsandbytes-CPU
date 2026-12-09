@@ -306,6 +306,8 @@ it dirty, while NT forces an eviction => **21% regression**.
 
 #### `gemv_fp16w_inference_cpu_*`: exported, **not yet wired to Python**
 
+**dev15 status**: still not wired to Python. Wiring it is three steps: ① define a `gemv_fp16w` op in `bitsandbytes/_ops.py` via `torch.library.define`; ② register a CPU kernel that calls `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}` through ctypes; ③ add the public API in `functional.py` plus a unit test. The C side (all three exports) is complete — only the Python wrapper is missing.
+
 Three variants, one per output precision (`_fp32` / `_bf16` / `_fp16`).
 
 **Purpose**: keep weights in fp16 and accumulate in fp32 — halve weight traffic while fp32

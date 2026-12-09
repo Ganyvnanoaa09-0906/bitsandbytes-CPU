@@ -16,6 +16,31 @@ sys.path.insert(0, ROOT)
 
 BACKTICK = chr(96)
 
+# 中文版附录：CLI 的表是英文的（终端输出与英文文档共用同一份数据），
+# 这里只补充中文读者需要的说明，且只写进 API_REFERENCE.md。
+# 注意：内容必须与 CLI 的 q3bit 段一致，改一处就要改另一处（有测试会比对关键词）。
+ZH_APPENDIX = """
+
+---
+
+## 中文补充：3-bit（q3bit）使用要点
+
+> 与上方 `q3bit` 段同一份数据源（`bitsandbytes_cpu_cli.py`）；这里只保留中文读者最常问的三件事。
+
+**混合精度配方（2026-10-23，Qwen3-1.7B 实测）**：`down_proj` 是 3-bit 损伤的主源 —— 全 3bit
+初始 eval 损伤 **+9.05 nats**；`skip_names=('lm_head','down_proj')` 后降到 **+0.87**，
+300 步 final **2.666**（全 3bit 为 3.338），RSS 8.03 → 4.14 GB。
+
+**已知问题（Windows，native dequant）**：单个进程跑 300 步可能触发 `0xC0000005`（VCRUNTIME，
+通常在第 90–160 步；换 torch 优化器仍复现）。分块跑（`--save-every 75 --resume <ckpt>` ×4）
+可稳定跑满 300 步；或 `BNB_Q3BIT_FORCE_TORCH=1` 走纯 torch 路径（更慢，但绕开 native）。
+详见技术报告 §7.192。
+
+**平台**：Windows（x86_64，MSVC DLL）｜ Linux（x86_64 / aarch64）｜ **Android/Termux（aarch64，
+dev15 起）** —— `build_termux.sh` 会编译 3-bit 内核，真机 C 层自检 **9/9** 通过
+（详见 [TERMUX.md](TERMUX.md)）。
+"""
+
 
 def main():
     from bitsandbytes_cpu_cli import render_markdown
@@ -29,7 +54,7 @@ def main():
     zh = os.path.join(ROOT, "docs_cpu", "API_REFERENCE.md")
     en = os.path.join(ROOT, "docs_cpu", "API_REFERENCE_EN.md")
     with open(zh, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(note_zh + "\n" + note_en + "\n\n" + md)
+        fh.write(note_zh + "\n" + note_en + "\n\n" + md + ZH_APPENDIX)
     with open(en, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(note_en + "\n\n" + md)
 

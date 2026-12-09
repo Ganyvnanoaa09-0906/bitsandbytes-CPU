@@ -45,8 +45,11 @@ AdamW8bit / 向量-标量叉验证 / 3-bit dequant / 2-bit dequant）
 
 ## 边界
 
-- aarch64 是**架构级**验证（qemu + 静态 musl），不是 Android/bionic 真机；Termux 真机
-  历史结论仍有效。
+- aarch64 的**架构级**验证是 qemu + 静态 musl（见上表）；**Android/bionic 真机**另有独立验证：
+  dev15 在 HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上用
+  `build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9**
+  （含 3-bit dequant 与两条 fused 3-bit GEMM），与 Linux 构建同一套内核覆盖。
+  两者是**不同工具链/不同 libc** 的证据，不可互相替代。
 - aarch64 gnu 库当前 zig 默认 glibc 目标为 2.27（若将来发 aarch64 manylinux wheel，
   需显式 `-target aarch64-linux-gnu.2.17`）。
 - AVX-512 运行时验证依赖真实硬件（EPYC 容器），本机只能做静态/编译检查。

@@ -9,6 +9,33 @@ import sys
 
 import torch
 
+# Torch floor, aligned with upstream bitsandbytes main (2026-12-03, PR #2171: torch>=2.6).
+# 2.4/2.5 still import and run, but they are not tested here and upstream removed its own
+# <2.6 compatibility shims, so a warning is emitted instead of a hard failure: a pinned
+# environment keeps working, while nobody is left guessing why an old torch misbehaves.
+_TORCH_MIN = (2, 6)
+
+
+def _torch_major_minor(version):
+    import re
+
+    m = re.match(r"(\d+)\.(\d+)", version)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+if _torch_major_minor(torch.__version__) < _TORCH_MIN:
+    import warnings
+
+    warnings.warn(
+        "bitsandbytes CPU fork: PyTorch %s is below the supported floor 2.6 "
+        "(upstream raised its own floor to 2.6 on 2026-12-03 and dropped the <2.6 "
+        "compatibility paths). 2.4/2.5 still run but are untested; upgrade with: "
+        "pip install -U torch --index-url https://download.pytorch.org/whl/cpu"
+        % torch.__version__,
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
 from . import _ops, utils
 from .autograd._functions import (
     MatmulLtState,
@@ -75,7 +102,7 @@ __pdoc__ = {
     "optim.optimizer.MockArgs": False,
 }
 
-__version__ = "0.50.2.dev14"
+__version__ = "0.50.2.dev15"
 
 # 挂载 gdn_cpu（GDN 融合内核 / patch_transformers 入口），让 bnb.gdn_cpu 可直接访问
 from . import gdn_cpu  # noqa: E402,F401

@@ -47,7 +47,7 @@ large-model fine-tuning and reducing memory usage.
 | Component | Purpose | Installation |
 |---|---|---|
 | Python 3.11 | runtime environment | official installer |
-| PyTorch (CPU build) | tensor computation core | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
+| PyTorch **>= 2.6** (CPU build) | tensor computation core | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | This project | training acceleration & memory optimization | see "2. Build" |
 
 > Note: this environment has no NVIDIA GPU, so install the **CPU** build of PyTorch.
@@ -122,6 +122,23 @@ selftest under `qemu-aarch64` (**5/5 PASS**); the same pass found and fixed an A
 blocker (an unguarded `_mm_sfence()` in the fused RMSNorm NT path). The x86-only AVX-512 /
 generic artefacts are irrelevant to Termux: ARM64 always loads the single regular `.so`.
 
+**2026-12-06 on-device verification (dev15)**: `bash build_termux.sh --selftest` passes first try
+on a HUAWEI nova 5i Pro (Kirin 810 / Android 10 / Termux / clang 21.1.8) — `.so` 1.2 MB,
+24 CPU symbols, C self-test **9/9 PASS** (3-bit dequant and both fused 3-bit GEMM paths included),
+i.e. the same kernel coverage as the Linux build. Measured training speed for reference: a
+5.15M-parameter AR model runs at **0.30 steps/s** on the phone (3.31 s/step — about 0.30× a 6-core
+laptop), which is another hard reason behind the "do not train on a phone" warning below.
+
+**Two Python-side constraints (dev15 writes them into the script footer)**:
+
+1. Termux has **no official aarch64 PyTorch wheel**; the community port 2.11.0 (~35 MB download /
+   ~266 MB installed) works.
+2. `build_termux.sh` links **libomp statically** while PyTorch ships its own OpenMP ⇒ loading both
+   in one process aborts with OpenMP `Error #15`. **Use separate processes** (one loads the `.so`,
+   one imports torch). `KMP_DUPLICATE_LIB_OK=TRUE` suppresses the abort, but the OpenMP
+   documentation explicitly allows silently wrong results under it — never use it for numerical
+   correctness tests.
+
 > ## WARNING: training on a phone is not advised
 >
 > Termux support **is implemented and has passed testing on a real device (HUAWEI
@@ -144,7 +161,9 @@ generic artefacts are irrelevant to Termux: ARM64 always loads the single regula
 > **Continuing means you accept all of the above.**
 >
 > Measured results are in the [Technical Guide](TECHNICAL_GUIDE_EN.md) and
-> [Tech Report](TECH_REPORT_EN.md); Termux-specific notes are in `TERMUX_GUIDE.md`
+> [Tech Report](TECH_REPORT_EN.md); Termux-specific notes are in [TERMUX_EN.md](TERMUX_EN.md)
+> (build, on-device verification matrix, measured performance, troubleshooting) and in the
+> repository-root `TERMUX_GUIDE.md` (ADB automation details).
 > at the repository root.
 
 ---
@@ -349,12 +368,12 @@ a real Qwen-structure full chain (8×1024 hidden, weights resident) measures **1
 seq=128** but **0.70x at seq=512** — DML's `F.sdpa` is 3-7x slower than CPU at long
 sequences (measured 158ms vs 22.9ms at S=1024), and the specialized
 `multi_head_attention` kernel requires a newer GPU driver (27.20.11032 on this machine
-is not supported). **Conclusion: enable only for short-sequence (seq≤256) training;
+is not supported). **Conclusion: enable only when batch×seq ≤ 256 tokens (that is exactly the fallback gate);
 long sequences, small models (H<1024) and quantized bases should stay pure CPU.**
 
 **Compatibility & machine self-check**: the executor uses the generic DirectML (D3D12)
 interface and was measured on AMD Radeon(TM) Graphics (R5-4500U). Intel UHD 630
-(i5-10400 etc.) runs the same interface — since R8 the executor is **machine-adaptive,
+(i5-10400 etc.) runs the same interface — since the R8 round introduced the calibration gate, the executor is **machine-adaptive,
 no manual pre-judgement needed**: the memory cap scales with system RAM, and at startup
 `calibrate_gpu()` measures the local iGPU/CPU GEMM ratio (two rounds, best kept, long
 warmup for iGPU clocks — a single round jitters ±0.1); below the gate (default 1.10,
@@ -365,10 +384,10 @@ calibration value and verdict. A "Basic Render Driver / software adapter" messag
 the vendor graphics driver is not installed or not active — the executor refuses to
 enable itself.
 
-**The async/concurrency squeeze is a proven dead end (R9)**: true CPU/iGPU concurrency
+**The async/concurrency squeeze is a proven dead end (R9 round)**: true CPU/iGPU concurrency
 is technically achievable (a background drain thread; 1.32x on a mixed workload), but
 applied to training it measured 0.83x vs resident — on this machine the iGPU is faster
-than the CPU, so any batch fraction given to the CPU lands on the critical path. Do not
+than the CPU, so any batch fraction given to the CPU lands on the critical path. **Caveat (2026-12-06 recheck)**: the retention percentages are not constants — the recorded run kept 54% (iGPU) / 53% (CPU) and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` on this machine measured 94% / 80% and projected 1.73x > 1.11x, with the iGPU alone at only 252 GFLOPS (about half the earlier 551) — retention depends strongly on the iGPU clock state. **The recommendation (do not overlap) stands because the gain is not robust, but never quote these numbers without the iGPU state they were measured in.** Do not
 attempt "half CPU, half iGPU" data-parallel or operator-split schemes.
 
 **Not for image-generation (SD) training**: measured on the same machine, every
@@ -542,6 +561,7 @@ py -3.11 scripts/igpu/igpu_fp16_tune.py              :: fp16 pure-compute tuning
 ⚠️ **Status: experimental, not wired into the training/inference path** and not shipped as a Python
 API in the wheel. Treat it as a measurement/verification tool. It is a different path from the
 DirectML executor in 4.8 (DirectML is Windows-only, OpenCL is cross-platform); do not mix conclusions.
+
 
 ### 4.12 The 4-bit optimizer (AdamW4bit: half the state of 8-bit)
 
@@ -1124,3 +1144,22 @@ winfr D: E:\recovered /extensive /n *
 - **4-bit CPU path**: nine usability-audit fixes (actionable errors for never-quantized layers,
   prequantized/checkpoint round-trips, OMP_NUM_THREADS vs torch threads).
 - **Experiment archive**: `exp/ue8m0/` records the negative result for MX power-of-two block scales.
+
+---
+
+## 12. What changed in dev13 / dev14 / dev15 (2026-12)
+
+**dev13 (late 2026-11)**
+
+- **The 4-bit optimizer symbol is back in the Windows build**, and `dumpbin /exports` is now a build gate: a missing required symbol fails the build (dev12 had silently shipped a DLL without `coptimizer_update_4bit_blockwise_cpu`, which degraded `AdamW4bit` to the pure-torch path). `AdamW4bit` also raises `RuntimeWarning` instead of falling back silently.
+- **iGPU/OpenCL**: the arena chunk is clamped to 0.9x `CL_DEVICE_MAX_MEM_ALLOC_SIZE` (devices that cap one allocation below 3.9 GB no longer fail on the first allocation); measured SD1.5 VAE/UNet envelopes (VAE only pays off for a single <=256x256 frame; naive whole-chain 64x64 UNet is ~31.7 s vs ~4.5 s on CPU); **segmented hybrid execution 0.82x** (all-CPU 1672.8 ms -> 1368.4 ms), better than either extreme (all-iGPU 0.91x).
+
+**dev14 (2026-12-03)**
+
+- **`bitsandbytes.q3bit` promoted to stable**: frozen public API + formal regression suite; storage is **10.94%** of fp32 (0.4375 B/weight); native-vs-torch parity <= 4e-7; fused GEMM vs dequantise+matmul <= 4e-7; LoRA-A / LoRA-B / input gradients **bit-identical** to a dequantised reference; 30-step convergence test; real-weight reconstruction 0.218-0.272 relative L2. 2-bit (dequant only) stays experimental.
+
+**dev15 (2026-12-06)**
+
+- **Android/Termux is a supported target, verified on real hardware**: `bash build_termux.sh --selftest` passes first try on a HUAWEI nova 5i Pro (Kirin 810 / Android 10 / Termux / clang 21.1.8) - `.so` 1.2 MB, 24 CPU symbols, C self-test **9/9** (3-bit dequant and both fused 3-bit GEMM paths included). The self-test grew from 5 to 9 checks, matching `build_linux.sh`: nothing is trimmed or stubbed out on Android.
+- **Two Python-side constraints are now stated in the script footer**: (1) Termux has no official aarch64 torch wheel (community port 2.11.0 works); (2) `build_termux.sh` links libomp statically while PyTorch ships its own OpenMP, so loading both in one process aborts with `Error #15` - use separate processes, and never use `KMP_DUPLICATE_LIB_OK=TRUE` for correctness tests.
+- **Cross-machine Rivet is deliberately unreleased** (pipeline stage transport; previously "CPU NVLink"): the two-machine experiment works (1.67x throughput) but ships only after longer validation; nothing in this release depends on it.

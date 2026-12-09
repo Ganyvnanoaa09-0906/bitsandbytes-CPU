@@ -1,3 +1,114 @@
+## v0.50.2.dev15 — Termux / Android ARM64 is a supported target (2026-12-06)
+
+**Termux support is now verified on real hardware, and it covers the new 3-bit kernels.**
+
+`build_termux.sh` was previously written but only exercised on a desktop-class ARM
+board. It has now been built **on a phone** (Huawei nova 5i Pro, Kirin 810, 8 cores,
+Android 10, Termux, clang 21.1.8) and the full torch-free C self-test passes there:
+
+```
+[REFERENCE BUILD — nova 5i Pro / Kirin 810 / Android 10 / Termux / clang 21.1.8]
+  [2/5] 探测编译器能力 ... [NEON] 采用 -mcpu=native（探测通过）  [OpenMP] 可用
+  [3/5] 编译 libbitsandbytes_cpu.so ... -> bitsandbytes/libbitsandbytes_cpu.so (1.2M)
+  [4/5] 导出符号抽查 ... 5/5 OK ｜ CPU 相关符号总数: 24
+  [5/5] C 层自检 ...
+    [PASS] quantize_blockwise 8bit 往返误差 <0.6%
+    [PASS] gemm_8bit 前向误差 <1%
+    [PASS] gemv_4bit nf4 输出有限且非全零
+    [PASS] AdamW8bit 单步更新有限且有效
+    [PASS] 向量分派(bs=64)与标量(bs=32)结果逐位一致
+    [PASS] 3-bit dequant 向量路径与标量参考一致
+    [PASS] 2-bit dequant 向量路径与标量参考一致
+    [PASS] transposed fused 3-bit GEMM 与标量参考一致
+    [PASS] fused 3-bit dequant+GEMM 与标量参考一致
+  === 汇总: 0 失败 / 9 项 ===
+```
+
+#### What this release adds
+
+* **Termux is a first-class build target for the *whole* kernel set**, including the
+  3-bit (`q3bit`) and 2-bit kernels that were previously only exercised on x86-64 and
+  aarch64 Linux. No kernel is disabled or stubbed out on Android.
+* `build_termux.sh` self-test list grew from 5 to **9** checks on this pass (vector vs
+  scalar bit-parity plus the four 3-bit/fused-GEMM paths), matching `build_linux.sh`.
+* The script's post-run summary now states the two real constraints for Python-side work
+  on Termux, so nobody re-discovers them the hard way:
+  * Termux has **no official aarch64 PyTorch wheel**; the community port (2.11.0,
+    ~35 MB download / ~266 MB installed) works;
+  * `build_termux.sh` links **libomp statically** while PyTorch ships its own OpenMP,
+    so loading both in one process aborts with OpenMP `Error #15`. **Run the `.so` check
+    and the `import torch` check in separate processes** (`termux_check.py` /
+    `torch_part.py`). `KMP_DUPLICATE_LIB_OK=TRUE` suppresses the abort but the OpenMP
+    documentation explicitly allows silently wrong results under it, so it must not be
+    used for numerical correctness tests.
+
+#### Aligned with upstream (2026-12-03)
+
+* **Minimum PyTorch raised to 2.6**, matching upstream bitsandbytes main (PR #2171), which
+  removed its own `<2.6` compatibility paths on the same day. The package **warns instead of
+  failing** on 2.4/2.5 — those versions still import and run, but they are no longer part of the
+  tested matrix, and a pinned environment keeps working. Stated in the README, QUICKSTART
+  (ZH/EN), the install section and `bitsandbytes-cpu help` (which regenerates `API_REFERENCE*`).
+* **Positioning stated explicitly** in the repository README (§ *Why this fork*): upstream now
+  optimises CPU *operators* (1.1–20× on blockwise quantise/dequantise since 0.50.0) and ships
+  CPU optimizers, so "it runs on CPU" is no longer by itself a differentiator. This fork's
+  moat is the *training stack* — fused GDN / RMSNorm / SwiGLU, **3-bit frozen base + LoRA
+  (stable)**, the **4-bit optimizer** (1.031 B/param), the disk balancer and the concurrency
+  planner — plus the experimental CPU-side cross-machine stage link and the Termux/Android
+  target. Written down so the claim stays honest as upstream closes the operator gap.
+
+#### Not in this release
+
+* **Rivet** (cross-machine pipeline/stage transport; previously described as a CPU-side "NVLink", renamed because NVLink is NVIDIA hardware while this is a plain-NIC link) is still under test and
+  is deliberately held back. It will land after validation on the two-machine bench
+  (laptop + desktop). Nothing in this release depends on it.
+
+#### Repository hygiene
+
+The GitHub repository now ships only the product (package sources, long-form docs,
+reproducible tools) instead of being mixed with working material:
+
+* **89 process artifacts removed from git** (kept on disk): session reports and
+  hand-off briefs (`SESSION_REPORT.md`, `FOR_DOUBAO.md`, `CURRENT_STATUS.md`,
+  `PROJECT_CODE_REVIEW.md`, `REPORT_clean_ar_clip.md`, `PRETRAIN_RUN2.md`), findings
+  memos (`SPEED_FINDINGS.md`, `LOOP_VERDICT.md`, `BOS_FIX.md`, `BNB_PATH_TRAP.md`,
+  `DATA_REPORT.md`, `POOL_STATUS.md`, `EFST_README.md`), and one-off probe
+  scripts/logs at the repository root (`*.ps1`, `*.cpp`, `*.cl`, `clean_*.txt`,
+  `h3_*.txt`, `q[1-4]_*.txt`, `*.bak`, experiment JSON, …).
+* The internal memos are **archived outside the repository** (`research/repo_notes/`)
+  so nothing is lost; `.gitignore` gained named rules so they cannot silently return.
+* **Missing files were added back to git** while reviewing the index — they were
+  referenced by shipped material but not tracked: `scripts/test/test_q3bit_formal.py`
+  (the "formal regression suite" this changelog cites), `scripts/test/_fqkv_child.py`
+  (imported by the tracked `test_fuse_qkv.py`), and the docs `Q3BIT_STABLE.md`,
+  `TERMUX.md`, `TERMUX_EN.md`.
+* **A duplicate `docs_cpu/` directory was merged away.** The repository root carried a
+  second, stale copy of the docs (dated 2026-10-28) next to the maintained
+  `bitsandbytes/docs_cpu/`. Its three unique files — `DISASTER_RECOVERY.md`,
+  `DISASTER_RECOVERY_EN.md`, `SCRIPT_MAP.md` — moved into `bitsandbytes/docs_cpu/`, the
+  two tools that read `SCRIPT_MAP.md` were repointed, and the stale copies were archived
+  outside the repository. Docs now have exactly one home, matching every link in the
+  READMEs; the docs gate (`check_docs.py`) passes on the merged directory.
+* No local file was deleted; only the index changed. Repository root now has 18
+  tracked entries (product + docs + build/self-test scripts) instead of 103, and the
+  tracked-file count went from 1927 to 1843.
+
+## v0.50.2.dev14 — CPU backend — q3bit promoted to stable (2026-12-03)
+
+#### Changes
+* `bitsandbytes.q3bit` (3-bit frozen base + LoRA) is now **stable**: the public API is
+  frozen and backed by a formal regression suite (`scripts/test/test_q3bit_formal.py`).
+* Verification performed:
+  * storage ratio **10.94%** of fp32 (0.4375 B/weight);
+  * native vs pure-torch parity <= 4e-7; fused GEMM vs dequantise+matmul <= 4e-7;
+  * LoRA-A / LoRA-B / input gradients **bit-identical** to a dequantised reference;
+  * 30-step convergence test on a quantised model;
+  * real-weight reconstruction error 0.218–0.272 relative L2 (theory: ~0.22);
+  * Linux: `build_linux.sh` produces `libbitsandbytes_cpu.so` exporting all four 3-bit
+    kernels, and the C-level selftest passes 9/9.
+* 2-bit stays **experimental**.
+* Docs: `docs_cpu/API_REFERENCE{,_EN}.md` section retitled from "(experimental)" to "(stable)".
+
 ### v0.45.1
 
 #### Improvements:

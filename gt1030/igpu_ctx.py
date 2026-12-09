@@ -72,6 +72,8 @@ class DevCtx(object):
         self._chunk_off = 0       # 当前块内偏移
         self._chunk_idx = -1
         self._off = 0             # **活跃**字节（release 会减）
+        self._pool = {}
+        self._tmp_live = set()
         self._peak = 0            # 历史峰值
         self._n = 0
         self._free_lists = {}     # chunk_idx -> [(offset, size), ...]  显式释放的空闲块
@@ -144,6 +146,9 @@ class DevCtx(object):
         self._free_lists.setdefault(idx, []).append((off, size))
         self._off -= size
         self._stats["freed"] += size
+        # 已显式归还的缓冲要从会话记录里摘掉，否则 end_session 会二次释放并打 warning
+        if self._session:
+            self._session = [x for x in self._session if x is not b]
         return True
 
     def _try_reuse(self, n, tag=""):
@@ -167,6 +172,26 @@ class DevCtx(object):
         if self._session is not None:
             self._session.append(b)
         return b
+
+    # ---- 步内小对象池：反向里那些"用完就死"的临时缓冲，按尺寸回收复用 ----
+    def tmp(self, nbytes):
+        """⚠ 已禁用：跨 session 复用会别名（A.17.68）。
+
+        原实现在 pool_flush() 之后把缓冲放回池，但 `end_session()` 仍然会回收它们；
+        下一轮 `tmp()` 就可能发回一块**已经被回收、已被别人占用**的区域 ⇒ 静默写坏数据。
+        实测后果：同一配置 30 步末验证 0.13280（池开）vs **0.10878（池关）**，差 18%。
+        现在一律走 `buf()`，保留本方法只为兼容调用点。
+        """
+        b = self.buf(nbytes)
+        self._tmp_live.add(b)
+        return b
+
+    def pool_flush(self):
+        """⚠ 已禁用（见 tmp 的说明）：不再把缓冲放回池，避免跨 session 别名。"""
+        self._tmp_live.clear()
+
+    def pool_stats(self):
+        return sum(len(v) for v in self._pool.values()), sum(k * len(v) for k, v in self._pool.items())
 
     def buf(self, nbytes, tag=""):
         n = (int(nbytes) + ALIGN - 1) // ALIGN * ALIGN
@@ -208,6 +233,13 @@ class DevCtx(object):
         cl.enqueue_copy(self.q, b, a)
         self.q.finish()
         return b
+
+    def up_into(self, buf, arr):
+        """把 host 数组写进已有 buffer（用于初始化裸 buf，比如 GN 的 gamma/beta）。"""
+        a = np.ascontiguousarray(arr)
+        cl.enqueue_copy(self.q, buf, a)
+        self.q.finish()
+        return buf
 
     def down(self, buf, shape, dtype=np.float16):
         out = np.empty(shape, dtype=dtype)

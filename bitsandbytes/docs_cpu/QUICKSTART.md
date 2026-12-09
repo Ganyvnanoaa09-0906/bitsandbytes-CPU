@@ -32,7 +32,7 @@ Markdown 版本由同一份表格生成，即 [`API_REFERENCE.md`](API_REFERENCE
 | 组件 | 用途 | 安装方式 |
 |---|---|---|
 | Python 3.11 | 运行环境 | 官方安装包 |
-| PyTorch（CPU 版本） | 张量计算核心 | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
+| PyTorch **≥ 2.6**（CPU 版本） | 张量计算核心 | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | 本项目 | 训练加速与内存优化 | 见「2. 编译」 |
 
 > 注意：本环境无 NVIDIA 显卡，请安装 PyTorch 的 **CPU 版本**。若您使用 GPU 环境，本项目并非为 GPU 场景设计，不推荐使用。
@@ -90,6 +90,13 @@ cd ~/bitsandbytes && bash build_termux.sh --selftest
 
 **2026-10-18 回归**：aarch64 交叉编译 + 静态 ARM64 自检在 `qemu-aarch64` 下 **5/5 PASS**；同轮发现并修复一处 ARM64 编译阻断（fused RMSNorm 的 `_mm_sfence()` 未加架构守卫）。x86 的 AVX-512 / generic 产物与 Termux 无关，ARM64 始终使用常规 `.so`。
 
+**2026-12-06 真机验证（dev15）**：在 HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9 PASS**（含 3-bit dequant 与两条 fused 3-bit GEMM），与 Linux 构建同一套内核覆盖。实测训练速度供参考：5.15M 参数的 AR 小模型在手机上 **0.30 步/s**（3.31 s/步，约为 6 核笔记本的 0.30 倍），这也是下面"不建议在手机上训练"的另一条硬理由。
+
+**Python 侧的两个约束（dev15 已写入脚本尾部提示）**：
+
+1. Termux **没有官方 aarch64 PyTorch wheel**；社区移植版 2.11.0（约 35 MB 下载 / 266 MB 安装）可用。
+2. `build_termux.sh` **静态链接 libomp**，而 PyTorch 自带另一份 OpenMP ⇒ 同一进程加载两者会触发 OpenMP `Error #15` 直接 abort。**必须分进程**（一个只加载 `.so`、一个只 `import torch`）；`KMP_DUPLICATE_LIB_OK=TRUE` 虽能压掉 abort，但 OpenMP 文档明确允许它带来**静默的错误结果**，因此数值正确性测试不得在该开关下运行。
+
 > ## ⚠️ 风险声明：不建议在手机上训练
 >
 > Termux 支持**已经实现并在真机（HUAWEI nova 5i Pro）上通过测试**，但**不推荐在 Termux 上训练或微调模型**。
@@ -107,7 +114,8 @@ cd ~/bitsandbytes && bash build_termux.sh --selftest
 >
 > **继续使用即视为您已同意上述全部风险。**
 >
-> 相关测试数据见 [技术文档](TECHNICAL_GUIDE.md) 与 [技术报告](TECH_REPORT.md)；Termux 专项说明见仓库根的 `TERMUX_GUIDE.md`。
+> 相关测试数据见 [技术文档](TECHNICAL_GUIDE.md) 与 [技术报告](TECH_REPORT.md)；Termux 专项说明见
+> [TERMUX.md](TERMUX.md)（构建/真机验证矩阵/性能实测/排错）与仓库根的 `TERMUX_GUIDE.md`（ADB 自动化细节）。
 
 ---
 
@@ -292,11 +300,11 @@ D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py -
 （8 层 1024 宽，权重常驻）**seq=128：1.35×**；但 **seq=512：0.70×**——DML 的
 `F.sdpa` 在长序列上比 CPU 慢 3~7 倍（S=1024 实测 158ms vs 22.9ms），且专用
 `multi_head_attention` 内核需要较新的 GPU 驱动（本机 27.20.11032 不支持）。
-**结论：只建议 seq≤256 的短序列训练开启；长序列、小模型（H<1024）、量化基座
+**结论：只建议「batch×seq ≤ 256 token」的短序列训练开启（这正是自动回退的门槛口径）；长序列、小模型（H<1024）、量化基座
 请保持纯 CPU。**
 
 **兼容性与换机自查**：本执行器基于通用 DirectML（D3D12）接口，已在 AMD Radeon(TM)
-Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口——自 R8 起执行器
+Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口——自 R8 轮引入校准门槛后，执行器
 为**换机自适应，无需人工预判**：内存上限按整机内存等比缩放，启动时 `calibrate_gpu()`
 实测本机核显/CPU GEMM 吞吐比（两轮取较好、长预热促核显爬频——单轮实测有 ±0.1 抖动），
 低于门槛（默认 1.10，`--igpu_min_gain 0` 跳过）自动回退并打印实测值，即「弱核显机器
@@ -304,7 +312,7 @@ Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口—
 打印校准值与判定。若提示「Basic Render Driver / 软件适配器」，说明未安装或未启用
 厂商图形驱动，执行器会自动拒绝启用。
 
-**异步/并发压榨已证死路（R9）**：CPU/核显真并发技术上是可行的（后台排空线程，
+**异步/并发压榨已证死路（R9 轮实验）**：CPU/核显真并发技术上是可行的（后台排空线程，
 混合负载 1.32×），但用于训练实测 0.83× vs 常驻——本机核显快于 CPU，分批给 CPU
 只会坐上关键路径。不要尝试「半 CPU 半核显」的数据并行或算子切分方案。
 
@@ -456,8 +464,7 @@ worksize 98304）实测 **1290 GFLOPS = GT 1030 理论值 1127 的 1.14×**；�
 权重对拍相对误差 7.6e-05，先对拍再读速度。
 
 **什么时候用核显（由 M 决定，不是"谁快"）**：M=1 给 CPU；**M≥64 给核显（约 2×）**。
-**异步并发不要做**：CPU 与核显同时跑时，iGPU 只保留 40~54%、CPU 只剩 53~61%（共享的 8 MB L3
-被 CPU 工作集挤掉），并发 1.1~1.3× 反而不如顺序执行 1.51×。
+**异步并发不要做**：CPU 与核显同时跑会互相拖慢（共享 8 MB L3 被 CPU 工作集挤掉）。历史一轮实测保留率 iGPU **54%** / CPU **53%**（报告 §7.109.5：551→298 GFLOPS、62.6→33.3 units/s），按分项投影并发 **1.1~1.3×**，不如顺序执行 **1.51×**。**但保留率不能当常数引用**：2026-12-06 重跑 `igpu_overlap_probe.py` 得到 iGPU 94% / CPU 80%、投影并发 1.73× > 顺序 1.11× —— 同机核显独跑吞吐只有历史值的一半（252 vs 551 GFLOPS），保留率对核显频率状态极敏感。**结论仍是不建议并发（收益不确定、实现复杂），引用数字时必须带上核显状态。**
 
 **复跑脚本**（仓库根目录，需要 `pyopencl` + CLBlast 动态库）：
 
@@ -470,6 +477,7 @@ py -3.11 scripts/igpu/igpu_fp16_tune.py              :: fp16 纯运算调参（n
 ⚠️ **状态：实验性，尚未接入训练/推理主路径**，也没有随 wheel 发布 Python API；把它当
 "测量与验证工具"用。它与 §4.8 的 DirectML 执行器是两条不同的路（DirectML 仅 Windows，
 OpenCL 跨平台），结论不能混用。
+
 
 ### 4.12 4-bit 优化器（AdamW4bit：状态再减半）
 
@@ -825,7 +833,7 @@ chkdsk <盘符>:          （不带 /f —— 只读报告，不修改数据）
 > 在完成镜像或确认恢复方案前，**不要向受损盘写入任何数据**——哪怕一个字节都可能
 > 覆盖 MFT 中待恢复的记录，造成不可逆损失。
 
-### 9.2 第一梯队：本仓库自带的 `sector_mirror`（绕过文件系统）
+### 9.2 尝试用 `sector_mirror`（绕过文件系统）
 
 > **适用**：本仓库仍可用（含已编译的 `sector_mirror.exe` / `sector_mirror_gui.exe`）。
 > 该工具使用 Win32 内核 API（`CreateFile` + `ReadFile`）**绕过文件系统**，直接读取磁盘
@@ -904,7 +912,7 @@ sector_mirror.exe 1 E:\d_drive.img
 - 用 **7-Zip** 提取 `.img`（若文件系统尚可读）；或
 - 用 **Windows File Recovery** 对镜像深度扫描（`winfr` 支持从镜像恢复）。
 
-#### 9.2.5 签名恢复 `sector_carve`（自带，可干翻 winfr 的 signature 模式）
+#### 9.2.5 签名恢复 `sector_carve`
 
 > **用途**：当 **MFT / 文件系统已损坏**、但**数据扇区还在**时，用【文件签名(magic bytes)】
 > **绕过文件系统**直接从镜像/原始扇区里把仍完整的常见文件抠出来 —— 这是 winfr 的
@@ -936,8 +944,7 @@ sector_carve.exe E: D:\carved_mom
 > 恢复 **3200+ 个文件**（照片/压缩包/PDF/MP4/Word/Excel/PPT）；PNG 99.6% 可打开、
 > docx 10/10 有效、MP4 完整；GUI 直扫物理盘恢复 **~95% 可用**。
 
-#### 9.2.6 元数据恢复 `mft_recover`（自带，可打平 winfr 的 regular 模式）
-
+#### 9.2.6 元数据恢复 `mft_recover`
 > **用途**：**MFT 本身还在**（哪怕文件已被删除、目录项已消失），按 `$MFT` 记录里的
 > `$FILE_NAME` / 大小 / 数据运行列表**精确还原**——这就是 winfr 的 regular 模式，但本工具
 > **只读**、**直接吃镜像或盘符**、**不需要挂载 NTFS**，还能按原始名字 + 精确大小输出。
@@ -993,7 +1000,7 @@ python tools\recovery_pipeline_selftest.py
 - `mft_selftest.py` 还会顺带跑 GUI 版（`mft_recover_gui.exe --selftest`）与 `--flat` 老格式回归；
 - `carve_selftest.py` 会顺带比对 **GUI 版与 CLI 版结果是否一致**（两个前端共用一套内核逻辑，防止改一处漏一处）。
 
-### 9.3 第二梯队：本仓库 / 工具均不可用时 → Windows File Recovery
+### 9.3 或者用时 → Windows File Recovery
 
 > **适用**：**MFT 损坏过于严重，连本仓库 / Python / exe 都无法运行**。退回微软商店的
 > Windows File Recovery。
@@ -1052,3 +1059,22 @@ winfr D: E:\recovered /extensive /n *
 - **4-bit CPU 路径**：9 项可用性审计修复（未量化层给出可操作的报错、prequantized/checkpoint 往返、
   OMP_NUM_THREADS 与 torch 线程的关系）。
 - **实验归档**：`exp/ue8m0/` 记录 MX power-of-two 块缩放的负结果（CPU 上不划算）。
+
+---
+
+## 12. dev13 / dev14 / dev15 变更摘要（2026-12）
+
+**dev13（2026-11 末）**
+
+- **Windows 构建恢复 4-bit 优化器符号**，并把 `dumpbin /exports` 断言写进构建流程：缺任何一个必需符号直接让构建失败（dev12 曾静默缺失 `coptimizer_update_4bit_blockwise_cpu`，导致 `AdamW4bit` 退化为纯 torch 路径）。`AdamW4bit` 也不再静默回退，改为抛 `RuntimeWarning`。
+- **iGPU/OpenCL**：arena 分块上限按 `CL_DEVICE_MAX_MEM_ALLOC_SIZE` 的 0.9 倍裁剪（单次分配上限低于 3.9 GB 的设备不再首次分配即失败）；SD1.5 VAE/UNet 收益边界实测（VAE 只在单帧 ≤256×256 划算；64×64 UNet 朴素整链 ~31.7 s vs CPU ~4.5 s）；**分段混合执行 0.82×**（全 CPU 1672.8 ms → 1368.4 ms），优于两端极值（全 iGPU 0.91×）。
+
+**dev14（2026-12-03）**
+
+- **`bitsandbytes.q3bit` 转正为 stable**：公开 API 冻结 + 正式回归套件；存储为 fp32 的 **10.94%**（0.4375 B/weight）；原生 vs 纯 torch 一致性 ≤ 4e-7；fused GEMM vs 反量化后 matmul ≤ 4e-7；LoRA-A / LoRA-B / 输入梯度与反量化参考**逐位一致**；30 步收敛测试；真实权重重建相对误差 0.218-0.272。2-bit 仍为 experimental。
+
+**dev15（2026-12-06）**
+
+- **Android/Termux 成为受支持目标并真机验证**：HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9**（含 3-bit dequant 与两条 fused 3-bit GEMM）；自检项由 5 项扩到 9 项，与 `build_linux.sh` 对齐，Android 上没有被裁剪或 stub 掉的内核。
+- **脚本尾部写明两个 Python 侧约束**：①Termux 无官方 aarch64 torch wheel（社区移植 2.11.0 可用）；②`build_termux.sh` 静态链接 libomp 而 PyTorch 自带 OpenMP，同进程加载触发 `Error #15` ⇒ 必须分进程；`KMP_DUPLICATE_LIB_OK=TRUE` 不得用于数值正确性测试。
+- **跨机链路 Rivet 暂不发布**（流水线阶段传输，原表述 "CPU NVLink"）：两台机器上的实验已跑通（1.67× 吞吐），按计划延后到双机长期验证后再合并；本版其余能力不依赖它。

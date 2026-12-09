@@ -70,7 +70,13 @@ from gt1030.igpu_time_emb import sinusoidal
 from gt1030.igpu_unet_t2d_dev import token_linear
 import gt1030.igpu_unet_full_dev as F
 
-u = UNet2DConditionModel.from_pretrained(r"D:\work\textmodel\_sd15_combined\unet").eval()
+# 只为拿到 time_embedding 的结构：随机初始化，不加载 3.4 GB 权重（低内存机器也能跑）
+_u_cfg = dict(
+    block_out_channels=(320, 640, 1280, 1280),
+    cross_attention_dim=768,
+    layers_per_block=2,
+)
+u = UNet2DConditionModel(**_u_cfg).eval()
 D = u.config.block_out_channels[-1]
 tdim = u.config.block_out_channels[0]
 with torch.no_grad():

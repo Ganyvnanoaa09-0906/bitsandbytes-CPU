@@ -152,6 +152,15 @@ wandb/
 # 本地实验/会话产物（dev15 起不入库；本地文件保留）
 # GitHub 仓库只放产品 + 长期文档 + 可复现工具。
 # ============================================================
+
+# ------------------------------------------------------------
+# 为什么：GitHub 仓库只放「产品 + 长期文档 + 可复现工具」。
+# 会话总结、任务单、状态快照、一次性探针脚本与日志属于工作过程，
+# 不应出现在 release 仓库里（它们已在本机保留；内部备忘另归档到
+# 仓库外的 research/repo_notes/）。
+# ============================================================
+
+# ---- 内部备忘（会话/状态/评审）----
 /SESSION_REPORT.md
 /FOR_DOUBAO.md
 /CURRENT_STATUS.md
@@ -167,6 +176,9 @@ wandb/
 /EFST_README.md
 /bench_results/SESSION_SUMMARY_*.md
 /i5build/MORNING_HANDOFF.md
+
+
+# ---- 根目录一次性探针/日志（保留本地，不入库）----
 /*.ps1
 !/termux_adb_test.ps1
 /*.cpp
@@ -178,6 +190,10 @@ wandb/
 /*.c
 !/bench_kernel.c
 /*.bak
+
+/*.bak
+
+# ---- 根目录实验数据/cache ----
 /.autotune_threads.json
 /_q3_concurrency.json
 /ab_muon*.json
@@ -187,3 +203,19 @@ wandb/
 /dist_*/
 *.failed_*
 *.failed
+
+
+# ---- 构建输出与失败尝试的备份 ----
+/dist_*/
+*.failed_*
+*.failed
+*.failed_*.py
+gt1030/*.failed_*
+/*.c
+!/bench_kernel.c
+
+# ---- 文档只有包内一份（bitsandbytes/docs_cpu/）；根目录副本已废弃 ----
+/docs_cpu/
+
+# YOLO/ultralytics 运行时配置（误提交过）
+/.ultralytics/
