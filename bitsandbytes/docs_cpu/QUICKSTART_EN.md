@@ -537,13 +537,18 @@ fp16 GEMM peaks at 1039 (0.92x) and fp32 GEMM at 655 (0.58x).
 **Device-resident single-layer training step** (weights resident on the device, loss/backward/Adam all
 on-device, the host sees a 4-byte loss per step):
 
-| Layer width | CPU | iGPU resident | Speedup |
-|---|---|---|---|
-| 2048 | 202.9 ms | 135.1 ms | **1.50x** |
-| 1024 | — | — | 1.35x |
-| 512 | — | — | **CPU wins at 1.24x** |
+| Layer | CPU | iGPU | Structure | Speedup |
+|---|---|---|---|---|
+| 2048x2048, b=2048 | 239.2 ms | 96.8 ms | per-step upload | **2.47x** |
+| 1024x1024, b=2048 | 73.0 ms | 31.3 ms | x/target resident | **2.33x** |
+| 512x512, b=1024 | 8.45 ms | 8.79 ms | x/target resident | 0.96x (parity) |
 
-Weights agree to 7.6e-05 relative error -- correctness before speed.
+Weights agree to 6.7e-05 relative error -- correctness before speed. dev16 fixed three
+measurement/implementation problems: the batch gather moved out of the timed loop (the old
+figure charged ~30 ms to both arms), the scattered transposed writes in `lossgrad`/`adam`
+became 16x16 tiles (21.8->8.1 ms, 27->16.3 ms), and the loss reduction went from a single
+serial workgroup to two stages (22->0.9 ms). **Do not use the resident path at 2048 wide**:
+CLBlast's offset path turns that dW GEMM from 31 ms into 48 ms.
 
 **When to use the iGPU (it is decided by M, not by "which is faster")**: M=1 goes to the CPU;
 **M>=64 goes to the iGPU (about 2x)**. **Do not run CPU and iGPU concurrently**: when both run, the

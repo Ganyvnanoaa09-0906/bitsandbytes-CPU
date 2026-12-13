@@ -438,7 +438,7 @@ no per-machine tuning required:
   two rounds, long warmup to let the iGPU reach clock — a single round measured ±0.1
   jitter) measures the iGPU/CPU throughput ratio; below `GPU_SCHED_CALIB_MIN`
   (default 1.10, `--igpu_min_gain 0` to skip) it falls back automatically and prints
-  the measured value. This machine (Vega 6) steadies at 1.2-1.5x → enabled; UHD 630 is
+  the measured value. The R5-4500U (Vega 6) steadies at 1.2-1.5x → enabled; UHD 630 is
   expected below the gate → automatic fallback, i.e. "turning on --igpu on a weak-iGPU
   machine is harmless; it simply does not engage". On a new machine run
   `python gpu_scheduler.py`: the last line prints the calibration value and verdict.
@@ -451,7 +451,7 @@ triggers true concurrency is a **background drain thread** (main thread enqueues
 background thread `.cpu()` drains + main thread computes on CPU concurrently; mixed
 workload measured 1.32x, each side degraded ~1.6x by the shared DDR4 bandwidth). But
 applied to training (micro-batch data parallel, half CPU half DML) it measured 0.83x
-vs resident — on this machine the DML is faster than the CPU, so any batch fraction
+vs resident — on the R5-4500U the DML is faster than the CPU, so any batch fraction
 given to the CPU lands on the critical path together with bandwidth contention; the
 optimal assignment is everything on the DML (the resident executor). Enqueueing from
 a non-main thread is racy (once hit a bare RuntimeError) and must not be relied on.
@@ -535,9 +535,33 @@ at 1039 (0.92x), fp32 GEMM at 655 (0.58x) -- pure-compute peak is not GEMM peak.
 **Device-resident training step**: the early version round-tripped per step (download y 47 ms, compute
 the loss in torch 16 ms, transpose in numpy 32 ms, upload 4 ms) and the host glue ate the gain. The
 resident version keeps y in its device buffer, one small kernel computes `d = y - target` and writes the
-gradient together with its transpose, and one workgroup reduces `sum(d^2)`; the host sees a 4-byte loss
-and the next batch. A 2048-wide layer measures CPU 202.9 ms -> device 135.1 ms (1.50x), weights agree
-to 7.6e-05.
+gradient together with its transpose, and a two-stage reduction sums `d^2`; the host sees a 4-byte loss
+and the next batch.
+
+**dev16 re-measurement (R5-4500U / gfx90c, same machine, drift reference 0.96x)**: 2048 wide,
+CPU 239.2 ms -> device 96.8 ms (**2.47x**, per-step upload); 1024, 73.0 -> 31.3 ms (**2.33x**,
+x/target resident); 512, 8.45 -> 8.79 ms (0.96x, resident, parity). Weights agree to 6.7e-05. The old
+figures (1.50x / 1.35x / CPU ahead at 1.24x) came from the old harness, which had three problems:
+
+1. **The batch gather sat inside the timed region but outside every phase**: `Xt[idx]` / `Yt[idx]` costs
+   about 30 ms per step and both arms paid it, compressing the ratio towards 1. Gathering now happens
+   before the timer starts.
+2. **The transposes were scattered writes**: `gyT[n*B+b]` and `pT[k*N+n]` are one non-coalesced 4-byte
+   store per element. `lossgrad` measured 21.8 ms, 2.4 ms without the transpose; a 16x16 tile brings it
+   to 8.1 ms (bit-identical), and `adam` 27 -> 16.3 ms. The tile must be 16x16: this device reports
+   **max_work_group_size = 256**, so 32x32 fails with `INVALID_WORK_GROUP_SIZE`.
+3. **The loss reduction was a single serial workgroup**: 256 threads over 4.2M elements, about 22 ms,
+   and it was not inside any phase timer. Two stages (512 partial sums, then one block) take 0.9 ms and
+   the phases now add up to the step within 0.3 ms.
+
+**Resident is not always faster**: at 2048 wide, per-step upload wins (96.8 ms vs 105.8-110.2 ms
+resident) because CLBlast takes a slow path when `b_off` is non-zero -- that dW GEMM goes from 31 ms to
+48 ms. At 1024 and below, resident wins.
+
+**Three OpenCL traps that fast-fail the driver (`0xC0000409`, no exception, no stack)**: a buffer that was
+never written and is then read by CLBlast (touch it with one `enqueue_copy` first); thousands of GEMMs
+queued without `finish()` (one sync per phase is required); and a tile larger than
+`max_work_group_size` (256 here).
 
 **Why CPU+iGPU concurrency does not work**: the two share the 8 MB L3, and the CPU working set
 evicts the iGPU's. Three CPU loads (single thread) against the idle-iGPU throughput: pure ALU spin

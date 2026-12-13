@@ -299,7 +299,7 @@ CPU<->iGPU round trips for gradients and updated weights.
 | DML `F.sdpa` (S=256/512/1024) | 4.2 / 27.2 / 158.1 ms vs CPU 1.4 / 5.8 / 22.9 ms (3-7x slower) |
 | `multi_head_attention` specialized kernel | unsupported on driver 27.20.11032 (RuntimeError; decode-only anyway) |
 
-**Conclusion**: iGPU acceleration on this machine is **viable but narrow** — GEMM-dense
+**Conclusion**: iGPU acceleration on the R5-4500U is **viable but narrow** — GEMM-dense
 short-sequence (seq≤256) workloads measure +30~35%; long sequences (seq≥512) are
 dragged to -30% by the slow DML attention implementation, and the driver cannot use
 the specialized kernel to fix it. Consistent with §3.5: "memory bandwidth is the
@@ -319,7 +319,7 @@ to work too?
 | Background drain thread (main thread enqueues + background thread `.cpu()` drains + main thread computes on CPU) | serial 1213ms → concurrent 921ms = **1.32x, true concurrency achieved** (shared DDR4 bandwidth degrades each side ~1.6x, yet the wall time still wins) |
 
 But applying "background drain + data parallel" to training (BS=4 SL=128, 8-layer
-Qwen-style block): 736.9ms vs resident 615.2ms = **0.83x** — on this machine the DML
+Qwen-style block): 736.9ms vs resident 615.2ms = **0.83x** — on the R5-4500U the DML
 is faster than the CPU (~1.6x), so any batch fraction given to the CPU lands on the
 critical path together with bandwidth contention; the optimal assignment is "everything
 on the DML" = the existing resident executor. **The async-concurrency technique works
@@ -359,7 +359,7 @@ machine's "2048² pipelined GEMM iGPU/CPU throughput ratio" (best of two rounds 
 long warmup to let the iGPU reach clock — a single round measured ±0.1 jitter; the
 same machine once read 1.20x and 1.06x). Below `GPU_SCHED_CALIB_MIN` (default 1.10;
 `--igpu_min_gain` to change, 0 to skip) it falls back automatically and prints the
-measured ratio. This machine (Vega 6) steadies at 1.2-1.5x → enabled; UHD 630 is
+measured ratio. The R5-4500U (Vega 6) steadies at 1.2-1.5x → enabled; UHD 630 is
 expected below the gate → automatic fallback — "enabling --igpu on a weak-iGPU machine
 is harmless; it simply does not engage". On a new machine run `python gpu_scheduler.py`;
 the last line prints the calibration value and verdict.
@@ -387,9 +387,14 @@ head 486.0, attn QK/AV 116.7/119.5 GFLOPS; the CPU on the same shapes gets 164-2
 fp16 GEMM peaks at 1039.4 (0.92x); fp32 GEMM at 655 (0.58x). **"pure compute meets the target" does
 not mean "GEMM meets the target"** -- the two numbers have to be reported separately.
 
-**Device-resident single-layer step**: a 2048-wide layer measures CPU 202.9 ms vs device 135.1 ms =
-**1.50x** (weights agree to 7.6e-05); a 1024 layer 1.35x; a 512 layer has the CPU ahead at 1.24x. The
-device returns only a 4-byte loss.
+**Device-resident single-layer step** (dev16 re-measurement, same machine, drift reference 0.96x): a
+2048-wide layer measures CPU 239.2 ms vs device 96.8 ms = **2.47x** (per-step upload); 1024, 73.0 ->
+31.3 ms = **2.33x** (x/target resident); 512, 8.45 -> 8.79 ms = 0.96x (resident, parity). Weights agree
+to 6.7e-05 and the device returns only a 4-byte loss. The old 1.50x / 1.35x / "CPU ahead at 1.24x" came
+from the old harness: it kept the fancy-index batch gather inside the timed region (about 30 ms paid by
+both arms), wrote the transposes as scattered stores and reduced the loss with a single serial
+workgroup (22 ms, untimed). After the fixes the 2048 phase breakdown is
+`gemm_fwd 31.2 - gemm_dW 30.8 - adam 16.1 - loss+reduce 8.9 - upload 10.0 ms`.
 
 **When to use the iGPU**: M=1 belongs to the CPU; **M>=64 belongs to the iGPU (about 2x)**.
 **Concurrency is not the answer**: the iGPU retains 40-54% and the CPU 53-61% (shared L3 thrashed). **Caveat (2026-12-06 recheck):** retention is not a constant — the recorded run kept 54%/53% and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` measured 94%/80% (iGPU alone at only half the earlier throughput) and projected 1.73x > 1.11x. The recommendation stands (the gain is not robust), but the numbers must always carry the iGPU clock state they came from (see QUICKSTART §4.11), so
@@ -432,10 +437,11 @@ dW 1.0e-06, Adam 1.7e-07, the transposed copy exact bit-for-bit, end-to-end loss
 => **the applicability window is "parameters >= 16 MB and a large K"; batch barely matters**
 (1.30 -> 1.31 when 1024 -> 4096).
 
-WARNING: **the two numbers do not contradict each other**: the table above belongs to the
-"OpenCL GEMM as a torch.autograd.Function" variant (1.30x); the later device-resident step
-(loss/backward/Adam all on the device, the host sees a 4-byte loss) reaches **1.50x** on the same
-2048-wide layer (earlier in this section). **Two versions of one thing -- cite them with the version.**
+WARNING: **the two numbers do not contradict each other, they are two harness generations**: the table
+above belongs to the "OpenCL GEMM as a torch.autograd.Function" variant (1.30x); the later
+device-resident step (loss/backward/Adam all on the device, the host sees a 4-byte loss) measures
+**2.47x** on the same 2048-wide layer after the dev16 fixes (earlier in this section; the old harness's
+1.50x is superseded). **Several generations of one thing -- always cite the version.**
 
 ### 3.9 The 4-bit optimizer: 1.031 B/parameter of state, 2.56x at 1M params and 1.74x at >=64M
 
@@ -496,11 +502,11 @@ whole-TU switch, and that is the physical reason the build host itself must supp
 Linux); `cextension` and `gdn_cpu` share the query and `doctor` prints it. Build side: on Linux
 `build_linux.sh --avx512` emits both .so files (measured here: 293 KB / 330 KB, zmm line counts
 **0 / 1856** -- the AVX2 artifact really contains no EVEX); on Windows `BNB_BUILD_AVX512=1` makes
-`build_manual.bat` emit the second DLL (untested on this machine: no MSVC here; on the todo list).
+`build_manual.bat` emit the second DLL (untested: no MSVC environment here; on the todo list).
 Selection verified on this AVX2 box: a normal import loads the AVX2 library; dropping a dummy
 AVX-512 DLL into the package and setting `BNB_CPU_FORCE_AVX512=1` makes `cextension` and `gdn_cpu`
 both pick it and `doctor` agrees on all three fields; removing it restores AVX2. **The end-to-end
-regression on real AVX-512 hardware is still pending** (this machine has none).
+regression on real AVX-512 hardware is still pending** (the R5-4500U has none).
 
 **Real-machine e2e (AVX-512 container, 2026-10-18)**: both artifacts built, `doctor` reported
 `cpu supports AVX-512 yes` / `AVX-512 library present` / `will load ...avx512.so`;

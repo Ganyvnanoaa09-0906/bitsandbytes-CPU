@@ -308,7 +308,7 @@ py -3.11 scripts/test/test_fused_kernels.py        :: 四个核的对拍（前�
 py -3.11 scripts/bench/bench_fused_final.py         :: 端到端（RMSNorm + 残差都走融合）
 py -3.11 scripts/bench/bench_fused_e2e3.py          :: v1/v2/v3 三种接法对比
 py -3.11 scripts/bench/bench_l3_vs_swiglu.py        :: 融合 vs 单独算（隔离对照）
-py -3.11 scripts/bench/bench_r5_threads.py          :: 线程数（本机 5 线程最优，6 反而慢 5.9%）
+py -3.11 scripts/bench/bench_r5_threads.py          :: 线程数（R5-4500U 上 5 线程最优，6 线程慢 5.9%）
 ```
 
 ### 3.6 GDN 接入 Transformers（gdn_cpu.py）
@@ -379,7 +379,7 @@ DRAM 流量约 17 GB/s）、copy 双向约 25~26 GB/s（单程约 12.5~13.1 GB/s
 | 逐算子调度（每算子排队+排空） | 慢约 2 倍 —— `torch_directml` 每次 `.to("cpu")/item()` 是**整队列排空**，单次约 10~15ms |
 | 大 GEMM 流水线（50×2048²，末尾同步一次） | 294.5 GFLOPS vs CPU 226.7 = **1.30×** |
 | 真实 Qwen 结构全链 seq=128（权重常驻） | **1.35×** |
-| 同全链 seq=512 | 0.70×（DML 的 `F.sdpa` 长序列 3~7× 慢于 CPU；`multi_head_attention` 专用内核需新驱动，本机 27.20.11032 不支持） |
+| 同全链 seq=512 | 0.70×（DML 的 `F.sdpa` 长序列 3~7× 慢于 CPU；`multi_head_attention` 专用内核需新驱动，R5-4500U 的 27.20.11032 不支持） |
 
 **实现要点**（`IgpuExecutor`，`scripts/misc/train.py --igpu` 的底层）：
 - `prepare(tokens=)`：前置检查（DirectML 可用 / 全 fp32 / 基座内存 ≤ 上限 / 每步
@@ -399,7 +399,7 @@ DRAM 流量约 17 GB/s）、copy 双向约 25~26 GB/s（单程约 12.5~13.1 GB/s
 - **启动时 GEMM 校准**（`calibrate_gpu()`）：用 2048² 流水线 GEMM（两轮取较好、
   长预热让核显爬频——单轮实测有 ±0.1 抖动）实测核显/CPU 吞吐比，低于
   `GPU_SCHED_CALIB_MIN`（默认 1.10，`--igpu_min_gain 0` 跳过）自动回退并打印实测值。
-  本机（Vega 6）稳态校准 1.2~1.5x → 启用；UHD 630 预期低于门槛 → 自动回退，
+  R5-4500U（Vega 6）稳态校准 1.2~1.5x → 启用；UHD 630 预期低于门槛 → 自动回退，
   即「弱核显机器开 --igpu 无害，只是自动不生效」。换机自查：
   `python gpu_scheduler.py` 末行直接打印校准值与判定。
 
@@ -408,13 +408,13 @@ DRAM 流量约 17 GB/s）、copy 双向约 25~26 GB/s（单程约 12.5~13.1 GB/s
 时间），普通「入队后 CPU 干活」天然串行；唯一能触发真并发的形态是**后台排空
 线程**（主线程入队 + 后台线程 `.cpu()` 排空 + 主线程并发算 CPU，混合负载实测
 1.32×，两端共享 DDR4 各劣化 ~1.6×）。但用于训练（微批数据并行半 CPU 半 DML）
-实测 0.83× vs 常驻——本机 DML 快于 CPU，分给 CPU 的批量连带宽争用一起坐上
+实测 0.83× vs 常驻——R5-4500U 上 DML 快于 CPU，分给 CPU 的批量连带宽争用一起坐上
 关键路径，最优分配＝全部给 DML（即常驻执行器）。非主线程入队为竞态行为
 （曾触发裸 RuntimeError），不可依赖。探针：`jiaoben/igpu_async_probe.py` /
 `igpu_async_drain_probe.py`。
 
 **普适准则**：CPU/核显并发只在**两设备算力接近**、或**负载天然分属各自强项**时才有正
-收益；若一设备明显更快（本机 DML ≈ 1.6× CPU），最优分配＝**全部给快设备**（常驻执行器），
+收益；若一设备明显更快（R5-4500U 上 DML ≈ 1.6× CPU），最优分配＝**全部给快设备**（常驻执行器），
 任何「半 CPU 半核显」都会让慢的那半连同带宽争用坐上关键路径。适用于任何「主快副慢」
 的异构加速：先测两设备吞吐比，明显 >1（如 1.2~1.5×）就别拆给慢设备；接近 1 或某类算子
 本就是慢设备强项时才值得异步，且必须块级/整步一次同步。
@@ -474,8 +474,30 @@ fp32 GEMM 655（0.58×）——纯运算峰值不等于 GEMM 峰值。
 
 **设备常驻训练步**：早期版本每步都在 host 与 device 之间来回（下载 y 47 ms、torch 里算 loss
 16 ms、numpy 转置 32 ms、上传 4 ms），host 胶水吃掉收益。常驻版的形态是：y 留在设备缓冲、
-一个小内核算 `d = y - target` 并同时写出梯度与其转置、一个工作组归约 `sum(d²)`；host 每步只见
-4 字节 loss 和下一批数据。2048 宽层实测 CPU 202.9 ms → 设备 135.1 ms（1.50×），权重对拍 7.6e-05。
+一个小内核算 `d = y - target` 并同时写出梯度与其转置、两阶段归约 `sum(d²)`；host 每步只见
+4 字节 loss 和下一批数据。
+
+**dev16 重测（R5-4500U / gfx90c，同一台机器，漂移参考 0.96×）**：2048 宽层 CPU 239.2 ms →
+设备 96.8 ms（**2.47×**，逐步骤上传）；1024 层 73.0 → 31.3 ms（**2.33×**，x/target 常驻）；
+512 层 8.45 → 8.79 ms（0.96×，常驻，基本持平）。权重相对误差 6.7e-05。旧值（1.50× / 1.35× /
+CPU 快 1.24×）测于旧 harness，三处问题都会压低设备臂或抬高 CPU 臂：
+
+1. **batch 预取留在计时区内、却不在任何分项里**。`Xt[idx]` / `Yt[idx]` 的花式索引每步约 30 ms，
+   两个臂都付，于是比值被压向 1。现在预取放在计时之前。
+2. **转置是散写**。`gyT[n*B+b]` 与 `pT[k*N+n]` 每个元素一次 4 字节、非合并写：`lossgrad`
+   实测 21.8 ms，去掉转置只剩 2.4 ms；改成 16×16 分块后 8.1 ms（逐位一致），`adam` 27 → 16.3 ms。
+   分块必须是 16×16 —— R5-4500U 的 `max_work_group_size` 只有 **256**，32×32 直接
+   `INVALID_WORK_GROUP_SIZE`。
+3. **loss 归约是单工作组串行**：256 个线程扫 420 万元素约 22 ms，且没被计时（藏在"未计账"里）。
+   改成两阶段（512 组部分和 + 一组收尾）后 0.9 ms，分项与整步对齐到 ±0.3 ms。
+
+**常驻不总是更快**：2048 宽层用逐步骤上传（96.8 ms），用常驻反而 105.8–110.2 ms —— CLBlast
+在 `b_off` 非零时走慢路径，那次 dW GEMM 从 31 ms 涨到 48 ms。1024 及以下常驻更快。
+
+**OpenCL 侧三条会让驱动直接 fast-fail（`0xC0000409`，无异常、无栈）的坑**：
+① 从未被写过的缓冲被 CLBlast 读 —— 先 `enqueue_copy` 一次把页落实；
+② 往队列里堆几千次 GEMM 而不 `finish()` —— 每个阶段一次同步是硬要求；
+③ 32×32 的分块超出 `max_work_group_size`（R5-4500U 为 256）。
 
 **为什么不能用"CPU+核显并发"**：两者共享 8 MB L3，CPU 工作集把核显的工作集挤出去。
 三档对照（CPU 单线程负载 → 核显相对空闲时的吞吐）：纯 ALU 自旋（工作集 0）**1.03×**、
@@ -519,7 +541,7 @@ fp32 GEMM 655（0.58×）——纯运算峰值不等于 GEMM 峰值。
 `if (has_avx512f())`；基础路径则用 `#pragma GCC target("avx2,fma,no-avx512f")` 防止编译器在
 普通函数里发射 EVEX 编码。`CMakeLists.txt` 的 `BNB_ENABLE_AVX512` 默认 OFF。
 
-**为什么必须"构建机自己跑得动 AVX-512"**：`-mavx512f` 是**整 TU** 级编译开关。实测在本机
+**为什么必须"构建机自己跑得动 AVX-512"**：`-mavx512f` 是**整 TU** 级编译开关。实测在 R5-4500U 上
 （AVX2-only）强行编译：产物 330 KB、1861 条 zmm 指令，一跑自检就 `Illegal instruction (132)`；
 把 zmm 归属到函数后发现，崩溃点不是手写内核，而是 `dequantizeBlockwise4bit/8bitCpu`、
 `fused_rmsnorm_bwd_cpu`、`optimizer_update_8bit_blockwise_cpu` 这些**每台机器都会调用**的普通
@@ -547,7 +569,7 @@ fp32 GEMM 655（0.58×）——纯运算峰值不等于 GEMM 峰值。
 `--generic` 用 `-march=x86-64 -DBNB_CPU_PORTABLE=1`：① 31 处 `__AVX2__ || x86` 守卫改成
 `BNB_AVX2_CODE && ...`，整块 AVX2 代码被预处理掉；② `has_avx2_cpu()` 直接返回 false；
 ③ `cpu_gdn.cpp` 的 `VO<true>` 与 `<true>` 分派实例不编译，只剩标量孪生。构建后断言
-`objdump` 里 AVX 指令 = 0（本机实测：144 KB、**0 条**、便携版 selftest **5/5 PASS**）。
+`objdump` 里 AVX 指令 = 0（R5-4500U 上实测：144 KB、**0 条**、便携版 selftest **5/5 PASS**）。
 选路三级：AVX-512 → AVX2 → generic（`BNB_CPU_FORCE_GENERIC=1` 强制 generic）。
 
 **构建 flags 的可移植性契约（真机抓到的一次事故，2026-10-18）**：AVX2 产物必须用**显式**
@@ -555,7 +577,7 @@ fp32 GEMM 655（0.58×）——纯运算峰值不等于 GEMM 峰值。
 的含义是 AVX-512，于是"AVX2 基线"产物里出现 **1204 条 zmm 指令** —— 这份 .so 发给 AVX2 机器
 会 SIGILL，而它正是默认分发给 AVX2 用户的那份。修复：`build_linux.sh` 代码生成固定显式 flags，
 并在构建后**断言 zmm 行数 = 0**（非 0 直接 exit 3）；`avx512/dual_lib_e2e.sh` 也做同样的断言。
-本机（AVX2 构建机）重编验证：0 / 1856 条。
+R5-4500U（AVX2 构建机）重编验证：0 / 1856 条。
 
 ## 4. 内存策略：为什么「量化冻结层」而不是「降权重存储精度」
 

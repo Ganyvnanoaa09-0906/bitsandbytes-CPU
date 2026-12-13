@@ -1,3 +1,44 @@
+## v0.50.2.dev16 — the iGPU resident step, re-measured and made 1.6x faster (2026-12-13)
+
+**The device-resident benchmark was measuring its own harness, and three kernels were
+leaving 40 ms on the table.** Same machine (Ryzen 5 4500U / gfx90c / 6 CU), drift
+reference 0.96x, correctness checked against the CPU arm every time (weights agree to
+6.7e-05):
+
+| layer | CPU | device | structure | speedup |
+|---|---|---|---|---|
+| 2048x2048, b=2048 | 239.2 ms | 96.8 ms | per-step upload | **2.47x** |
+| 1024x1024, b=2048 | 73.0 ms | 31.3 ms | x/target resident | **2.33x** |
+| 512x512, b=1024 | 8.45 ms | 8.79 ms | x/target resident | 0.96x (parity) |
+
+The previously published figures were 1.50x / 1.35x / CPU-ahead-1.24x. What changed:
+
+* **The batch gather moved out of the timed region.** `Xt[idx]` / `Yt[idx]` costs about
+  30 ms per step at 2048 wide and sat inside the timer but outside every phase, so both
+  arms paid it and the ratio collapsed towards 1.
+* **The transposed writes became 16x16 tiles.** `gyT[n*B+b]` and `pT[k*N+n]` were one
+  non-coalesced 4-byte store per element: `lossgrad` 21.8 ms -> 8.1 ms (bit-identical
+  result), `adam` 27 ms -> 16.3 ms. The tile is 16x16 because this device reports
+  `max_work_group_size = 256`; 32x32 fails with `INVALID_WORK_GROUP_SIZE`.
+* **The loss reduction became two stages.** A single 256-thread workgroup over 4.2M
+  elements took about 22 ms and was not inside any phase timer; 512 partial sums plus a
+  finishing block take 0.9 ms, and the phase timers now add up to the step within 0.3 ms.
+
+The resident path is not unconditionally better: at 2048 wide CLBlast's non-zero `b_off`
+path turns that dW GEMM from 31 ms into 48 ms, so the script uses per-step upload for
+wide layers and residency for narrow ones. `scripts/igpu/igpu_clblast_resident.py` now
+runs both structures, prints the phase breakdown, and takes `STEP_COUNT` / `CLBLAST_DLL`
+from the environment.
+
+Also documented, because each one costs an afternoon: this AMD OpenCL driver **fast-fails
+the process** (`0xC0000409`, no exception, no stack) on a buffer that was never written
+before CLBlast reads it, and on thousands of GEMMs queued without `finish()`.
+
+One candidate fix was measured and rejected: collapsing the four per-step host
+synchronisations into one (enqueue everything, read the loss back a step later) came out
+*slower* — 102.2 ms vs 99.9 ms at 2048 wide — so the step is not host-sync bound and the
+per-phase sync stays.
+
 ## v0.50.2.dev15 — Termux / Android ARM64 is a supported target (2026-12-06)
 
 **Termux support is now verified on real hardware, and it covers the new 3-bit kernels.**
