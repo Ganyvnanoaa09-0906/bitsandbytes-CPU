@@ -22,8 +22,8 @@ bitsandbytes-cpu help 8bitopt  # one section: the 8-bit optimizer
 bitsandbytes-cpu help 4bit     # one section: 4-bit layers on a CPU
 ```
 
-Section keys: `intro start 4bit qlora 8bitopt kernels toolkit threads memory gdn disks
-layers optim functional notes`.
+Section keys: `intro start 4bit qlora 8bitopt 4bitopt igpu quant23 avx512 kernels toolkit
+threads memory gdn disks layers optim functional notes`.
 
 `help`, `detect`, `doctor` and `version` **do not need torch**: this package deliberately
 does not depend on it (the name `torch` on PyPI is the CUDA build, about 2.5 GB), so a
@@ -46,7 +46,7 @@ large-model fine-tuning and reducing memory usage.
 
 | Component | Purpose | Installation |
 |---|---|---|
-| Python 3.11 | runtime environment | official installer |
+| Python **>= 3.10** (verified on 3.11) | runtime environment | official installer |
 | PyTorch **>= 2.6** (CPU build) | tensor computation core | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | This project | training acceleration & memory optimization | see "2. Build" |
 
@@ -100,10 +100,10 @@ no usable generic artifact for non-AVX2 machines yet (`--no-avx2` currently does
 see `TECHNICAL_GUIDE_EN.md` 6).
 
 **Cross-compilation**: `build_linux.sh` honours the `CC` / `CXX` environment
-variables, so a cross toolchain can be supplied. The script does not infer the
-target architecture, so probes such as `-march=native` reflect the host unless the
-relevant macros (e.g. `-D__AVX2__`) are passed explicitly — see
-`bash build_linux.sh --help`.
+variables, so a cross toolchain can be supplied — **there is no `--arch` switch**. The
+compile flags are pinned to explicit `-march=x86-64 -mavx2 -mfma -mf16c` (never
+`-march=native`: on an AVX-512 build host it silently turns the "AVX2 baseline" into
+AVX-512-only), so a cross toolchain only has to understand those flags.
 
 ### 2A.2 Android / Termux (ARM64)
 
@@ -184,7 +184,8 @@ set PYTHONIOENCODING=utf-8
 ### 4.1 Quantize frozen layers (reduce memory)
 
 ```python
-from sd_quant import apply_quant_frozen
+# Source tree only (scripts/video/); not shipped in the wheel
+from scripts.video.sd_quant import apply_quant_frozen
 n, saved = apply_quant_frozen(model, quant_dtype='8bit',
                               exclude_names=('to_q','to_v','to_k','to_out'))
 print(f"quantized {n} layers, saved {saved//1048576} MB")
@@ -234,12 +235,14 @@ patch_transformers()        # MUST be called BEFORE loading the model
 ```
 
 **Purpose**: replace the slow Gated DeltaNet computation in Qwen3-Next/3.5 with the
-fused kernel provided by this project (approximately 35× faster).
+fused kernel provided by this project. Two figures, two scopes: **≈35x** on the
+single-layer forward+backward microbenchmark (T=1024); **~45x** end to end (backward
+728 s → seconds).
 
 ### 4.5 Background memory monitor (protect SSD)
 
 ```python
-from torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
+from bitsandbytes.torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
 ev = start_mem_monitor(interval=10)     # check every 10 s
 ... training loop ...
 suspend_mem_monitor(ev)
@@ -255,7 +258,8 @@ trigger disk swap and frequent I/O), it prints `SWAP!` as a warning.
 ### 4.6 Quantized base direct training (true quantized storage + LSQ)
 
 ```python
-from quant_lora import QuantLinearTrainable
+# Source tree only (scripts/lib/); not shipped in the wheel
+from scripts.lib.quant_lora import QuantLinearTrainable
 import torch.nn as nn
 
 lin = nn.Linear(128, 96)
@@ -271,11 +275,12 @@ codes themselves are not updated. Use when memory is tight and "scale-only, no c
 update" is acceptable. This reuses the repo's `quantize_blockwise` / `quantize_4bit`
 and codebook interfaces.
 
-Unified training entry point (upper-level project):
+Unified training entry point (`scripts/misc/train.py` in this repo; `--base_model` and
+`--data_path` are both required):
 
 ```bat
-cd 那很有乐子了~
-python scripts/misc/train.py --method quant_base --base_model <path> --quant_dtype nf4
+cd /d <clone path>
+py -3.11 scripts/misc/train.py --method quant_base --base_model <path> --data_path <jsonl> --quant_dtype nf4
 ```
 
 ### 4.7 EFST: MoE expert-specific fine-tuning (memory-saving)
@@ -284,7 +289,7 @@ python scripts/misc/train.py --method quant_base --base_model <path> --quant_dty
 freeze the rest, significantly reducing trainable parameters and memory.
 
 ```python
-from efst import EFSTConfig, apply_efst
+from bitsandbytes.efst import EFSTConfig, apply_efst
 
 # Approach A: auto-select the hottest top_k experts via calibration data
 config = EFSTConfig(
@@ -328,22 +333,22 @@ Measured (3-layer Qwen3Next hybrid, top-2): trainable 725,712 → 143,600 (19.8%
 ```bat
 :: Enable the block-level iGPU resident executor (experimental, off by default).
 :: NOTE: the main training env (torch >=2.6) must NOT install torch-directml (mutually
-:: pinned torch versions; co-installing breaks both). Run --igpu from the dedicated
-:: DML venv (.venv_dml, torch 2.4.1 + torch_directml); in the main env, --igpu just
-:: prints a venv hint and falls back to pure CPU automatically.
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu
+:: pinned torch versions; co-installing breaks both). Run --igpu from a dedicated
+:: DML venv (torch 2.4.1 + torch_directml); <DML venv>\python.exe below is that
+:: interpreter. --base_model and --data_path are required.
+<DML venv>\python.exe scripts/misc/train.py --igpu --base_model <path> --data_path <jsonl>
 
 :: Customize the per-step token cap and the fp32 base-weight memory cap (MB)
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu --igpu_max_tokens 128 --igpu_mem_mb 4096
+<DML venv>\python.exe scripts/misc/train.py --igpu --base_model <path> --data_path <jsonl> --igpu_max_tokens 128 --igpu_mem_mb 4096
 
 :: Lower the enable gate (startup calibration must reach this iGPU/CPU ratio); 0 = skip calibration
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu --igpu_min_gain 1.05
+<DML venv>\python.exe scripts/misc/train.py --igpu --base_model <path> --data_path <jsonl> --igpu_min_gain 1.05
 ```
 
 **What it does**: at training start, **all weights are moved to the iGPU once** (frozen
 base weights are never re-uploaded); forward and backward run entirely on the iGPU and
-**synchronize only once per step** — the only iGPU form measured as a net win
-(about +30% on the GEMM-heavy parts).
+**synchronize only once per step** — the only iGPU form measured as a net win on the
+R5-4500U / Vega 6 machine (about +30% on the GEMM-heavy parts).
 
 **Why not per-operator scheduling**: every `.to("cpu")` / `item()` in `torch_directml`
 is a **full queue drain (measured ~10-15ms each)**. Per-operator / per-layer round
@@ -367,7 +372,7 @@ updated weights.
 a real Qwen-structure full chain (8×1024 hidden, weights resident) measures **1.35x at
 seq=128** but **0.70x at seq=512** — DML's `F.sdpa` is 3-7x slower than CPU at long
 sequences (measured 158ms vs 22.9ms at S=1024), and the specialized
-`multi_head_attention` kernel requires a newer GPU driver (27.20.11032 on this machine
+`multi_head_attention` kernel requires a newer GPU driver (driver 27.20.11032 on the R5-4500U machine
 is not supported). **Conclusion: enable only when batch×seq ≤ 256 tokens (that is exactly the fallback gate);
 long sequences, small models (H<1024) and quantized bases should stay pure CPU.**
 
@@ -375,7 +380,7 @@ long sequences, small models (H<1024) and quantized bases should stay pure CPU.*
 interface and was measured on AMD Radeon(TM) Graphics (R5-4500U). Intel UHD 630
 (i5-10400 etc.) runs the same interface — since the R8 round introduced the calibration gate, the executor is **machine-adaptive,
 no manual pre-judgement needed**: the memory cap scales with system RAM, and at startup
-`calibrate_gpu()` measures the local iGPU/CPU GEMM ratio (two rounds, best kept, long
+`calibrate_gpu()` measures that machine's iGPU/CPU GEMM ratio (two rounds, best kept, long
 warmup for iGPU clocks — a single round jitters ±0.1); below the gate (default 1.10,
 `--igpu_min_gain 0` to skip) it falls back automatically and prints the measured value,
 so "turning --igpu on a weak-iGPU machine is harmless; it simply does not engage".
@@ -386,8 +391,8 @@ enable itself.
 
 **The async/concurrency squeeze is a proven dead end (R9 round)**: true CPU/iGPU concurrency
 is technically achievable (a background drain thread; 1.32x on a mixed workload), but
-applied to training it measured 0.83x vs resident — on this machine the iGPU is faster
-than the CPU, so any batch fraction given to the CPU lands on the critical path. **Caveat (2026-12-06 recheck)**: the retention percentages are not constants — the recorded run kept 54% (iGPU) / 53% (CPU) and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` on this machine measured 94% / 80% and projected 1.73x > 1.11x, with the iGPU alone at only 252 GFLOPS (about half the earlier 551) — retention depends strongly on the iGPU clock state. **The recommendation (do not overlap) stands because the gain is not robust, but never quote these numbers without the iGPU state they were measured in.** Do not
+applied to training it measured 0.83x vs resident — on the R5-4500U the iGPU is faster
+than the CPU, so any batch fraction given to the CPU lands on the critical path. **Caveat (2026-12-06 recheck)**: the retention percentages are not constants — the recorded run kept 54% (iGPU) / 53% (CPU) and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` on the R5-4500U measured 94% / 80% and projected 1.73x > 1.11x, with the iGPU alone at only 252 GFLOPS (about half the earlier 551) — retention depends strongly on the iGPU clock state. **The recommendation (do not overlap) stands because the gain is not robust, but never quote these numbers without the iGPU state they were measured in.** Do not
 attempt "half CPU, half iGPU" data-parallel or operator-split schemes.
 
 **Not for image-generation (SD) training**: measured on the same machine, every
@@ -400,7 +405,8 @@ inside the plugin. SD training stays pure CPU (fp32).
 **Python API** (drive it in your own script; `scripts/misc/train.py` already embeds this flow):
 
 ```python
-from gpu_scheduler import IgpuExecutor
+# Source tree only (scripts/lib/); not shipped in the wheel
+from scripts.lib.gpu_scheduler import IgpuExecutor
 
 ex = IgpuExecutor(model)                 # prepare() returns a reason when not applicable
 print(ex.prepare(tokens=batch_size * seq_len))  # "OK" = enabled, model resides on iGPU
@@ -428,12 +434,14 @@ of its baseline, no room left). In eager mode `RMSNorm` is 6 aten operators
 | `fused_add_scale(x, y, scale=None)` | `x + scale * y` (`scale=None` degenerates to `x + y`) | `x + scale * y` |
 | `fused_add_scale_rmsnorm(x, y, scale, weight, eps=1e-6)` | `RMSNorm(x + scale*y)` in one pass | residual + norm, two passes |
 
-All four are `torch.autograd.Function` with **both forward and backward** — they drop
-straight into a training graph, no hand-written backward needed.
+The first three are independent `torch.autograd.Function` subclasses;
+`fused_add_scale_rmsnorm` is a composite wrapper over them. All four have **both
+forward and backward** — they drop straight into a training graph, no hand-written
+backward needed.
 
 **Option A: one-liner wiring (recommended, no model-code changes)**
 ```python
-import enable_fused
+from scripts.lib import enable_fused   # source tree only
 enable_fused.enable()             # RMSNorm only (smallest, safest change)
 enable_fused.enable(block=True)   # also residual + LayerScale
 # enable_fused.enable(rmsnorm=True, swiglu=True, block=True)   # everything
@@ -445,7 +453,7 @@ it also affects already-built instances, but a clear ordering is easier to debug
 
 **Option B: explicit calls**
 ```python
-import fused_cpu
+from scripts.lib import fused_cpu      # source tree only
 assert fused_cpu.available()          # the DLL must export cfused_*, otherwise rebuild
 
 # residual + LayerScale + RMSNorm in one pass (was two)
@@ -462,7 +470,7 @@ py -3.11 scripts/test/test_fused_kernels.py     :: all four kernels vs eager (fw
 py -3.11 scripts/bench/bench_fused_final.py      :: end to end (RMSNorm and residual both fused)
 py -3.11 scripts/bench/bench_fused_e2e3.py       :: three wiring variants compared
 py -3.11 scripts/bench/bench_l3_vs_swiglu.py     :: fused vs unfused, isolated
-py -3.11 scripts/bench/bench_r5_threads.py       :: thread count (5 is optimal here; 6 is 5.9% SLOWER)
+py -3.11 scripts/bench/bench_r5_threads.py       :: thread count (on R5-4500U, 5 is optimal; 6 is 5.9% slower)
 ```
 Numerics: `max|delta| ~1e-7 to 1e-6` vs eager (fp32 accumulation order only);
 `state_dict` keys unchanged, so checkpoints interload safely.
@@ -598,8 +606,10 @@ still 0 because its absmax is 0.
 - fp32 parameters only; `blocksize` is compiled in at 256 and any other value raises
 - it is a **separate class**, not a replacement for `torch.optim.AdamW`; quantised state does not
   promise reproducible runs (same seed and data still take a different path from fp32)
-- if the DLL does not export `coptimizer_update_4bit_blockwise_cpu`, **import fails loudly** instead
-  of falling back to 8-bit
+- if the DLL does not export `coptimizer_update_4bit_blockwise_cpu` there is **no error**:
+  it falls back to a pure-torch implementation (force it with
+  `BNB_ADAMW4BIT_FORCE_TORCH=1`) and prints nothing — check
+  `bitsandbytes.optim.adamw4bit.native_available()` to see which path ran
 - release status: available from the `0.50.2.dev3` build onward
 
 ### 4.13 2-bit and 3-bit quantisation (quant2bit / quantnbit)
@@ -632,18 +642,18 @@ difference is 0.0003 (inside noise), and uniform keeps decoding a multiply-add.
   base never needs to be differentiable
 
 ```python
-from quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit: 2.5 bits/weight
-from quantnbit import quantize as quantize_n, dequantize as dequantize_n   # any N-bit
+from scripts.lib.quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit: 2.5 bits/weight
+from scripts.lib.quantnbit import quantize as quantize_n, dequantize as dequantize_n   # any N-bit
 
-packed, absmax, meta = quantize(w, block=64)        # 2-bit, 4 codes per byte
-w2 = dequantize(packed, absmax, *meta)
-print(bytes_per_weight(64))                         # 2.5
+packed, absmax, n, pad, shape = quantize(w, block=64)   # 2-bit, 4 codes/byte; returns 5 values
+w2 = dequantize(packed, absmax, n, pad, shape)
+print(bytes_per_weight(64))                             # 0.3125 bytes = 2.5 bits/weight
 
 packed3, absmax3, meta3 = quantize_n(w, bits=3, block=64)   # 3-bit
 w3 = dequantize_n(packed3, absmax3, meta3)
 ```
 
-⚠️ **Status: script-level components (repo root), not in the wheel**; they are the reference
+⚠️ **Status: script-level components (`scripts/lib/`), not in the wheel**; they are the reference
 implementation of the format and its measurements, not part of the training path.
 
 ### 4.14 AVX-512 builds (experimental)
@@ -791,7 +801,7 @@ py -3.11 scripts/misc/train.py --flash auto --flash_threshold 0.6
 ### 5.3 Read back cold parameters (Python interface)
 
 ```python
-from disk_balancer import DiskLoadBalancer, DiskBalancerConfig
+from bitsandbytes.disk_balancer import DiskLoadBalancer, DiskBalancerConfig
 balancer = DiskLoadBalancer(DiskBalancerConfig(mode="auto"))
 balancer.attach_model(model)      # register the model; auto-detect frozen cold params
 balancer.start()
@@ -827,7 +837,7 @@ balancer.cleanup()                # delete caches after training
 
 ```python
 import argparse
-from disk_balancer import add_flash_args, parse_flash_args
+from bitsandbytes.disk_balancer import add_flash_args, parse_flash_args
 
 parser = argparse.ArgumentParser()
 add_flash_args(parser)              # inject --flash etc. into your script
@@ -843,7 +853,7 @@ if cfg is not None:
 **Approach 2: construct the config object directly (no command line)**
 
 ```python
-from disk_balancer import DiskBalancerConfig, DiskLoadBalancer
+from bitsandbytes.disk_balancer import DiskBalancerConfig, DiskLoadBalancer
 
 cfg = DiskBalancerConfig(
     mode="auto",              # "auto" / "manual"
@@ -1115,7 +1125,7 @@ winfr D: E:\recovered /extensive /n *
 
 - **NT-store fast paths**: large 4-bit dequant outputs (≥16 MiB) and RMSNorm (chosen by the
   `x + res + out` footprint vs per-CCX L3) now use non-temporal writes — measured 1.7–2.0× at
-  32/64 MB outputs on this machine.
+  32/64 MB outputs (two independent runs).
 - **Reproducible releases**: `tools/normalize_sdist.py` plus `tools/check_sdist_identity.py --sdist`
   audit the **uploaded bytes** (2-DLL policy; identity is sha256-only — never size or shape);
   cross-machine equality uses the normalized *decompressed tar* sha.

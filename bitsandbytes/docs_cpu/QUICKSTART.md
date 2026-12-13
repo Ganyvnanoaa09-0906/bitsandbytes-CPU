@@ -15,7 +15,7 @@ bitsandbytes-cpu help 8bitopt  # 只看一节：8-bit 优化器
 bitsandbytes-cpu help 4bit     # 只看一节：CPU 上的 4-bit 层
 ```
 
-节名：`intro start 4bit qlora 8bitopt kernels toolkit threads memory gdn disks layers optim functional notes`。
+节名：`intro start 4bit qlora 8bitopt 4bitopt igpu quant23 avx512 kernels toolkit threads memory gdn disks layers optim functional notes`。
 
 `help` / `detect` / `doctor` / `version` **不需要 torch**：本包刻意不依赖 torch（PyPI 上的 `torch` 是 CUDA 版，约 2.5 GB），所以一个还没装 torch 的用户也能先读到该装什么。只有 `selftest` 需要 torch，缺了会直接告诉你怎么装。
 
@@ -31,7 +31,7 @@ Markdown 版本由同一份表格生成，即 [`API_REFERENCE.md`](API_REFERENCE
 
 | 组件 | 用途 | 安装方式 |
 |---|---|---|
-| Python 3.11 | 运行环境 | 官方安装包 |
+| Python **≥ 3.10**（验证用 3.11） | 运行环境 | 官方安装包 |
 | PyTorch **≥ 2.6**（CPU 版本） | 张量计算核心 | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | 本项目 | 训练加速与内存优化 | 见「2. 编译」 |
 
@@ -77,7 +77,7 @@ bash build_linux.sh --selftest
 
 脚本会自动探测 AVX2（x86_64）或 NEON（aarch64），并探测 OpenMP 是否可用（OpenMP 缺失时关闭）。产物为 `bitsandbytes/libbitsandbytes_cpu.so`。**x86 的硬下限是 AVX2**：无 AVX2 的机器没有可用的通用产物（`--no-avx2` 当前编译不过，原因见 `TECHNICAL_GUIDE.md` §6 第 6 条）。
 
-**交叉编译**：`build_linux.sh` 接受 `CC` / `CXX` 环境变量，可指定交叉工具链；脚本本身不做目标架构推断，若要让 `-march=native` 之类的探测结果正确，需显式传入 `-D__AVX2__` 等宏或改用 `--arch` 参数（见 `bash build_linux.sh --help`）。
+**交叉编译**：`build_linux.sh` 只接受 `CC` / `CXX` 环境变量指定工具链，**没有 `--arch` 之类的架构开关**；编译 flags 固定为显式 `-march=x86-64 -mavx2 -mfma -mf16c`（脚本刻意不用 `-march=native`：在 AVX-512 构建机上它会把「AVX2 基线」悄悄编成 AVX-512-only），所以交叉工具链只要认得这几个 flag 即可。
 
 ### 2A.2 Android / Termux（ARM64）
 
@@ -135,7 +135,8 @@ set PYTHONIOENCODING=utf-8
 ### 4.1 量化冻结层（降低内存占用）
 
 ```python
-from sd_quant import apply_quant_frozen
+# 仅源码树内可用（scripts/video/），不随 wheel 发布
+from scripts.video.sd_quant import apply_quant_frozen
 n, saved = apply_quant_frozen(model, quant_dtype='8bit',
                               exclude_names=('to_q','to_v','to_k','to_out'))
 print(f"已量化 {n} 层，节省 {saved//1048576} MB")
@@ -180,12 +181,12 @@ from bitsandbytes.gdn_cpu import patch_transformers
 patch_transformers()        # 必须在加载模型之前调用
 ```
 
-**说明**：将 Qwen3-Next/3.5 中较慢的 Gated DeltaNet 计算替换为本项目提供的融合内核（约 35 倍加速）。
+**说明**：将 Qwen3-Next/3.5 中较慢的 Gated DeltaNet 计算替换为本项目提供的融合内核。口径两档：单层前向+反向微基准（T=1024）**≈35×**；端到端反向 728 s → 秒级，**约 45×**。
 
 ### 4.5 后台内存监视（保护 SSD）
 
 ```python
-from torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
+from bitsandbytes.torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
 ev = start_mem_monitor(interval=10)     # 每 10 秒检查一次
 ... 训练循环 ...
 suspend_mem_monitor(ev)
@@ -200,7 +201,8 @@ suspend_mem_monitor(ev)
 ### 4.6 量化基座直接训练（真量化存储 + LSQ）
 
 ```python
-from quant_lora import QuantLinearTrainable
+# 仅源码树内可用（scripts/lib/），不随 wheel 发布
+from scripts.lib.quant_lora import QuantLinearTrainable
 import torch.nn as nn
 
 lin = nn.Linear(128, 96)
@@ -214,11 +216,11 @@ out.sum().backward()           # 反向：梯度流回可学习标度 scale（LS
 75%、4bit（nf4/fp4）省约 87.5%；基座码字本身不更新。适用于内存紧张、且接受「只调标度
 不调码字」的场景。本能力复用本仓库的 `quantize_blockwise` / `quantize_4bit` 与码本接口。
 
-统一训练入口（上层项目）：
+统一训练入口（本仓库的 `scripts/misc/train.py`；`--base_model` / `--data_path` 都是必填）：
 
 ```bat
-cd 那很有乐子了~
-python scripts/misc/train.py --method quant_base --base_model <path> --quant_dtype nf4
+cd /d <克隆路径>
+py -3.11 scripts/misc/train.py --method quant_base --base_model <path> --data_path <jsonl> --quant_dtype nf4
 ```
 
 ### 4.7 EFST：MoE 专家专项微调（省内存）
@@ -227,7 +229,7 @@ python scripts/misc/train.py --method quant_base --base_model <path> --quant_dty
 显著降低可训练量与内存占用。
 
 ```python
-from efst import EFSTConfig, apply_efst
+from bitsandbytes.efst import EFSTConfig, apply_efst
 
 # 方式 A：用校准数据自动选最热的 top_k 个专家
 config = EFSTConfig(
@@ -266,19 +268,19 @@ opt = bnb.optim.AdamW8bit(filter(lambda p: p.requires_grad, model.parameters()),
 ```bat
 :: 启用核显块级常驻执行器（实验性，默认关闭）
 :: 注意：主训练环境（torch ≥2.6）不装 torch-directml（两者钉死的 torch 版本互斥，
-:: 同环境安装会互相破坏）；跑 --igpu 请用独立 DML venv（.venv_dml，torch 2.4.1 +
-:: torch_directml）。主环境直接跑 --igpu 会得到 venv 引导提示并自动回退纯 CPU。
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu
+:: 同环境安装会互相破坏）；跑 --igpu 请用独立 DML venv（torch 2.4.1 + torch_directml），
+:: 下文 <DML venv>\python.exe 即该 venv 的解释器；--base_model / --data_path 必填。
+<DML venv>\python.exe scripts/misc/train.py --igpu --base_model <path> --data_path <jsonl>
 
 :: 自定义每步 token 上限 与 fp32 基座内存上限（MB）
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu --igpu_max_tokens 128 --igpu_mem_mb 4096
+<DML venv>\python.exe scripts/misc/train.py --igpu --base_model <path> --data_path <jsonl> --igpu_max_tokens 128 --igpu_mem_mb 4096
 
 :: 调低核显启用门槛（校准比 ≥ 该值才启用）；0 = 跳过启动校准
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu --igpu_min_gain 1.05
+<DML venv>\python.exe scripts/misc/train.py --igpu --base_model <path> --data_path <jsonl> --igpu_min_gain 1.05
 ```
 
 **作用**：训练时把**全部权重常驻核显**（冻结基座只搬一次），前向+反向全程在核显上
-执行，**每步只同步一次**——这是本机实测唯一有正收益的核显形态（GEMM 段约 +30%）。
+执行，**每步只同步一次**——这是 R5-4500U / Vega 6 上实测唯一有正收益的核显形态（GEMM 段约 +30%）。
 
 **为什么不是「逐算子调度」**：`torch_directml` 的每次 `.to("cpu")` / `item()` 都是
 一次**整队列排空（实测单次约 10~15ms）**，逐算子/逐层往返等于每步付 10+ 次排空，
@@ -299,21 +301,21 @@ D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py -
 一次）DML 294.5 GFLOPS vs CPU 226.7 GFLOPS = **1.30×**；真实 Qwen 结构全链
 （8 层 1024 宽，权重常驻）**seq=128：1.35×**；但 **seq=512：0.70×**——DML 的
 `F.sdpa` 在长序列上比 CPU 慢 3~7 倍（S=1024 实测 158ms vs 22.9ms），且专用
-`multi_head_attention` 内核需要较新的 GPU 驱动（本机 27.20.11032 不支持）。
+`multi_head_attention` 内核需要较新的 GPU 驱动（R5-4500U 那台机器上的 27.20.11032 不支持）。
 **结论：只建议「batch×seq ≤ 256 token」的短序列训练开启（这正是自动回退的门槛口径）；长序列、小模型（H<1024）、量化基座
 请保持纯 CPU。**
 
 **兼容性与换机自查**：本执行器基于通用 DirectML（D3D12）接口，已在 AMD Radeon(TM)
 Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口——自 R8 轮引入校准门槛后，执行器
 为**换机自适应，无需人工预判**：内存上限按整机内存等比缩放，启动时 `calibrate_gpu()`
-实测本机核显/CPU GEMM 吞吐比（两轮取较好、长预热促核显爬频——单轮实测有 ±0.1 抖动），
+实测该机核显/CPU GEMM 吞吐比（两轮取较好、长预热促核显爬频——单轮实测有 ±0.1 抖动），
 低于门槛（默认 1.10，`--igpu_min_gain 0` 跳过）自动回退并打印实测值，即「弱核显机器
 开 --igpu 无害，只是自动不生效」。换机后运行 `py -3.11 gpu_scheduler.py`，末行直接
 打印校准值与判定。若提示「Basic Render Driver / 软件适配器」，说明未安装或未启用
 厂商图形驱动，执行器会自动拒绝启用。
 
 **异步/并发压榨已证死路（R9 轮实验）**：CPU/核显真并发技术上是可行的（后台排空线程，
-混合负载 1.32×），但用于训练实测 0.83× vs 常驻——本机核显快于 CPU，分批给 CPU
+混合负载 1.32×），但用于训练实测 0.83× vs 常驻——在 R5-4500U 上核显快于 CPU，分批给 CPU
 只会坐上关键路径。不要尝试「半 CPU 半核显」的数据并行或算子切分方案。
 
 **生图（SD）训练不要开核显**：同机实测 SD UNet 主力算子在 DML 上全面落后
@@ -325,7 +327,8 @@ Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口—
 **Python 接口**（脚本内自行驱动，`scripts/misc/train.py` 已内置同款流程）：
 
 ```python
-from gpu_scheduler import IgpuExecutor
+# 仅源码树内可用（scripts/lib/），不随 wheel 发布
+from scripts.lib.gpu_scheduler import IgpuExecutor
 
 ex = IgpuExecutor(model)                 # 不满足条件时 prepare() 返回原因
 print(ex.prepare(tokens=batch_size * seq_len))  # "OK" = 已启用，模型常驻核显
@@ -351,11 +354,12 @@ print(ex.prepare(tokens=batch_size * seq_len))  # "OK" = 已启用，模型常�
 | `fused_add_scale(x, y, scale=None)` | `x + scale * y`（`scale=None` 时退化为 `x + y`） | `x + scale * y` |
 | `fused_add_scale_rmsnorm(x, y, scale, weight, eps=1e-6)` | `RMSNorm(x + scale*y)` 一步出 | 残差 + norm 两趟 |
 
-四个都是 `torch.autograd.Function`，**前向反向都有** ⇒ 可直接放进训练图，不需要手写 backward。
+前三个是独立的 `torch.autograd.Function` 子类；`fused_add_scale_rmsnorm` 是它们之上的组合封装。
+**前向反向都有** ⇒ 可直接放进训练图，不需要手写 backward。
 
 **方式 A：一键接线（推荐，不改模型代码）**
 ```python
-import enable_fused
+from scripts.lib import enable_fused   # 仅源码树内可用
 enable_fused.enable()             # 只融合 RMSNorm（改动面最小，最稳）
 enable_fused.enable(block=True)   # 再加残差 + LayerScale
 # enable_fused.enable(rmsnorm=True, swiglu=True, block=True)   # 全开
@@ -366,7 +370,7 @@ enable_fused.enable(block=True)   # 再加残差 + LayerScale
 
 **方式 B：显式调用**
 ```python
-import fused_cpu
+from scripts.lib import fused_cpu      # 仅源码树内可用
 assert fused_cpu.available()          # DLL 里必须有 cfused_* 导出，否则要重新编译
 
 # 残差 + LayerScale + RMSNorm 一步出（原来是两趟）
@@ -383,7 +387,7 @@ py -3.11 scripts/test/test_fused_kernels.py     :: 四个核 vs eager 对拍（�
 py -3.11 scripts/bench/bench_fused_final.py      :: 端到端（RMSNorm + 残差都走融合）
 py -3.11 scripts/bench/bench_fused_e2e3.py       :: v1/v2/v3 三种接法对比
 py -3.11 scripts/bench/bench_l3_vs_swiglu.py     :: 融合 vs 单独算（隔离对照）
-py -3.11 scripts/bench/bench_r5_threads.py       :: 线程数（本机 5 线程最优，6 反而慢 5.9%）
+py -3.11 scripts/bench/bench_r5_threads.py       :: 线程数（R5-4500U 上 5 线程最优，6 线程慢 5.9%）
 ```
 数值：与 eager `max|Δ| ~1e-7 ~ 1e-6`（fp32 累加顺序不同所致），
 `state_dict` 键名不变 ⇒ checkpoint 可安全互载。
@@ -512,7 +516,9 @@ fp32 absmax；16 个对称电平（码 0 = −1，码 15 = +1）。**精确 0 �
 
 - 只支持 **fp32 参数**；`blocksize` 编译期固定 256，传其它值直接报错
 - 它是**独立类**，不替换 `torch.optim.AdamW`；量化状态**不保证可复现轨迹**（同 seed 同数据，路径与 fp32 不同）
-- DLL 里没有 `coptimizer_update_4bit_blockwise_cpu` 时**导入即报错**，不会静默退回 8-bit
+- DLL 里没有 `coptimizer_update_4bit_blockwise_cpu` 时**不会报错**：自动走纯 torch 回退
+  （`BNB_ADAMW4BIT_FORCE_TORCH=1` 可强制该路径），当前版本也不打印提示 —— 想确认到底走没走
+  原生内核，用 `bitsandbytes.optim.adamw4bit.native_available()`
 - 发布状态：`0.50.2.dev3` 起的构建提供
 
 ### 4.13 2-bit / 3-bit 量化（quant2bit / quantnbit）
@@ -543,12 +549,12 @@ uniform 让解码回到一次乘加。
   5.5538（与格式自身的值一致），LoRA 参数可训、loss 下降，基座不需要可微
 
 ```python
-from quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit：2.5 bit/权重
-from quantnbit import quantize as quantize_n, dequantize as dequantize_n   # 任意 N-bit
+from scripts.lib.quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit：2.5 bit/权重
+from scripts.lib.quantnbit import quantize as quantize_n, dequantize as dequantize_n   # 任意 N-bit
 
-packed, absmax, meta = quantize(w, block=64)        # 2-bit 打包（4 码/字节）
-w2 = dequantize(packed, absmax, *meta)
-print(bytes_per_weight(64))                         # 2.5
+packed, absmax, n, pad, shape = quantize(w, block=64)   # 2-bit 打包（4 码/字节），返回 5 个值
+w2 = dequantize(packed, absmax, n, pad, shape)
+print(bytes_per_weight(64))                             # 0.3125 字节 = 2.5 bit/权重
 
 packed3, absmax3, meta3 = quantize_n(w, bits=3, block=64)   # 3-bit
 w3 = dequantize_n(packed3, absmax3, meta3)
@@ -684,7 +690,7 @@ py -3.11 scripts/misc/train.py --flash auto --flash_threshold 0.6
 ### 5.3 冷参数读回（Python 接口）
 
 ```python
-from disk_balancer import DiskLoadBalancer, DiskBalancerConfig
+from bitsandbytes.disk_balancer import DiskLoadBalancer, DiskBalancerConfig
 balancer = DiskLoadBalancer(DiskBalancerConfig(mode="auto"))
 balancer.attach_model(model)      # 注册模型，自动检测冻结层冷参数
 balancer.start()
@@ -719,7 +725,7 @@ balancer.cleanup()                # 训练结束后删除缓存
 
 ```python
 import argparse
-from disk_balancer import add_flash_args, parse_flash_args
+from bitsandbytes.disk_balancer import add_flash_args, parse_flash_args
 
 parser = argparse.ArgumentParser()
 add_flash_args(parser)              # 为脚本注入 --flash 等相关参数
@@ -735,7 +741,7 @@ if cfg is not None:
 **方式二：直接构造配置对象（不经过命令行）**
 
 ```python
-from disk_balancer import DiskBalancerConfig, DiskLoadBalancer
+from bitsandbytes.disk_balancer import DiskBalancerConfig, DiskLoadBalancer
 
 cfg = DiskBalancerConfig(
     mode="auto",              # "auto" / "manual"
@@ -859,8 +865,8 @@ cl /O2 /utf-8 /DNOMINMAX /DNDEBUG tools\sector_mirror_gui.c /Fe:sector_mirror_gu
 gcc -O2 -o sector_mirror.exe tools\sector_mirror.c -ladvapi32
 ```
 
-> **注意**：两版均为 Windows 专用（依赖 Win32 内核 API）。**命令行版已在本机
-> （MSVC `cl`）编译通过并实测验证**：无参数列盘、源盘符自动解析到物理盘、稀疏镜像、
+> **注意**：两版均为 Windows 专用（依赖 Win32 内核 API）。**命令行版已在
+> Windows + MSVC `cl` 上编译通过并实测验证**：无参数列盘、源盘符自动解析到物理盘、稀疏镜像、
 > 进度显示均正常。**GUI 版**也编译通过，仅依赖 Windows 系统 DLL。不同系统/盘符组合
 > 请先小范围验证（稀疏文件在 FAT32 移动盘上可能不支持，建议 NTFS 移动盘）。
 
@@ -1034,7 +1040,7 @@ winfr D: E:\recovered /extensive /n *
 ## 10. dev11 变更摘要（2026-11）
 
 - **NT store 快路径**：4-bit dequant 的大输出（≥16 MiB）与 RMSNorm（按 `x + res + out` 总足迹 vs
-  每 CCX L3）启用 non-temporal 写；本机 32/64 MB 输出实测 1.7–2.0×。
+  每 CCX L3）启用 non-temporal 写；32/64 MB 输出实测 1.7–2.0×（两次独立运行）。
 - **发布可复现**：`tools/normalize_sdist.py` 归一化 + `tools/check_sdist_identity.py --sdist`
   审计**上传字节**（2-DLL 策略；身份只认 sha256，禁止按 size/形状判定）；跨机器用归一化解压 tar 的 sha。
 - **门禁收紧**：`check_docs.py` 要求 ZH+EN 六份齐全；门禁 `--selftest` 16 例、CLI 对抗 20 例、
