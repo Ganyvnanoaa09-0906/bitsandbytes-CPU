@@ -15,7 +15,7 @@ bitsandbytes-cpu help 8bitopt  # 只看一节：8-bit 优化器
 bitsandbytes-cpu help 4bit     # 只看一节：CPU 上的 4-bit 层
 ```
 
-节名：`intro start 4bit qlora 8bitopt kernels toolkit threads memory gdn disks layers optim functional notes`。
+节名：`intro start 4bit qlora 8bitopt 4bitopt igpu quant23 avx512 kernels toolkit threads memory gdn disks layers optim functional notes`。
 
 `help` / `detect` / `doctor` / `version` **不需要 torch**：本包刻意不依赖 torch（PyPI 上的 `torch` 是 CUDA 版，约 2.5 GB），所以一个还没装 torch 的用户也能先读到该装什么。只有 `selftest` 需要 torch，缺了会直接告诉你怎么装。
 
@@ -31,7 +31,7 @@ Markdown 版本由同一份表格生成，即 [`API_REFERENCE.md`](API_REFERENCE
 
 | 组件 | 用途 | 安装方式 |
 |---|---|---|
-| Python 3.11 | 运行环境 | 官方安装包 |
+| Python **≥ 3.10**（验证用 3.11） | 运行环境 | 官方安装包 |
 | PyTorch **≥ 2.6**（CPU 版本） | 张量计算核心 | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | 本项目 | 训练加速与内存优化 | 见「2. 编译」 |
 
@@ -77,7 +77,7 @@ bash build_linux.sh --selftest
 
 脚本会自动探测 AVX2（x86_64）或 NEON（aarch64），并探测 OpenMP 是否可用（OpenMP 缺失时关闭）。产物为 `bitsandbytes/libbitsandbytes_cpu.so`。**x86 的硬下限是 AVX2**：无 AVX2 的机器没有可用的通用产物（`--no-avx2` 当前编译不过，原因见 `TECHNICAL_GUIDE.md` §6 第 6 条）。
 
-**交叉编译**：`build_linux.sh` 接受 `CC` / `CXX` 环境变量，可指定交叉工具链；脚本本身不做目标架构推断，若要让 `-march=native` 之类的探测结果正确，需显式传入 `-D__AVX2__` 等宏或改用 `--arch` 参数（见 `bash build_linux.sh --help`）。
+**交叉编译**：`build_linux.sh` 只接受 `CC` / `CXX` 环境变量指定工具链，**没有 `--arch` 之类的架构开关**；编译 flags 固定为显式 `-march=x86-64 -mavx2 -mfma -mf16c`（脚本刻意不用 `-march=native`：在 AVX-512 构建机上它会把「AVX2 基线」悄悄编成 AVX-512-only），所以交叉工具链只要认得这几个 flag 即可。
 
 ### 2A.2 Android / Termux（ARM64）
 
@@ -135,7 +135,8 @@ set PYTHONIOENCODING=utf-8
 ### 4.1 量化冻结层（降低内存占用）
 
 ```python
-from sd_quant import apply_quant_frozen
+# 仅源码树内可用（scripts/video/），不随 wheel 发布
+from scripts.video.sd_quant import apply_quant_frozen
 n, saved = apply_quant_frozen(model, quant_dtype='8bit')
 print(f"已量化 {n} 层，节省 {saved//1048576} MB")
 ```
@@ -182,12 +183,12 @@ from bitsandbytes.gdn_cpu import patch_transformers
 patch_transformers()        # 必须在加载模型之前调用
 ```
 
-**说明**：将 Qwen3-Next/3.5 中较慢的 Gated DeltaNet 计算替换为本项目提供的融合内核（约 35 倍加速）。
+**说明**：将 Qwen3-Next/3.5 中较慢的 Gated DeltaNet 计算替换为本项目提供的融合内核。口径两档：单层前向+反向微基准（T=1024）**≈35×**；端到端反向 728 s → 秒级，**约 45×**。
 
 ### 4.5 后台内存监视（保护 SSD）
 
 ```python
-from torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
+from bitsandbytes.torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
 ev = start_mem_monitor(interval=10)     # 每 10 秒检查一次
 ... 训练循环 ...
 suspend_mem_monitor(ev)
@@ -202,7 +203,8 @@ suspend_mem_monitor(ev)
 ### 4.6 量化基座直接训练（真量化存储 + LSQ）
 
 ```python
-from quant_lora import QuantLinearTrainable
+# 仅源码树内可用（scripts/lib/），不随 wheel 发布
+from scripts.lib.quant_lora import QuantLinearTrainable
 import torch.nn as nn
 
 lin = nn.Linear(128, 96)
@@ -216,11 +218,11 @@ out.sum().backward()           # 反向：梯度流回可学习标度 scale（LS
 75%、4bit（nf4/fp4）省约 87.5%；基座码字本身不更新。适用于内存紧张、且接受「只调标度
 不调码字」的场景。本能力复用本仓库的 `quantize_blockwise` / `quantize_4bit` 与码本接口。
 
-统一训练入口（上层项目）：
+统一训练入口（本仓库的 `scripts/misc/train.py`；`--base_model` / `--data_path` 都是必填）：
 
 ```bat
-cd <仓库根>
-python scripts/misc/train.py --method quant_base --base_model <path> --quant_dtype nf4
+cd /d <克隆路径>
+py -3.11 scripts/misc/train.py --method quant_base --base_model <path> --data_path <jsonl> --quant_dtype nf4
 ```
 
 ### 4.7 EFST：MoE 专家专项微调（省内存）
@@ -229,7 +231,7 @@ python scripts/misc/train.py --method quant_base --base_model <path> --quant_dty
 显著降低可训练量与内存占用。
 
 ```python
-from efst import EFSTConfig, apply_efst
+from bitsandbytes.efst import EFSTConfig, apply_efst
 
 # 方式 A：用校准数据自动选最热的 top_k 个专家
 config = EFSTConfig(
@@ -272,11 +274,12 @@ opt = bnb.optim.AdamW8bit(filter(lambda p: p.requires_grad, model.parameters()),
 | `fused_add_scale(x, y, scale=None)` | `x + scale * y`（`scale=None` 时退化为 `x + y`） | `x + scale * y` |
 | `fused_add_scale_rmsnorm(x, y, scale, weight, eps=1e-6)` | `RMSNorm(x + scale*y)` 一步出 | 残差 + norm 两趟 |
 
-四个都是 `torch.autograd.Function`，**前向反向都有** ⇒ 可直接放进训练图，不需要手写 backward。
+前三个是独立的 `torch.autograd.Function` 子类；`fused_add_scale_rmsnorm` 是它们之上的组合封装。
+**前向反向都有** ⇒ 可直接放进训练图，不需要手写 backward。
 
 **方式 A：一键接线（推荐，不改模型代码）**
 ```python
-import enable_fused
+from scripts.lib import enable_fused   # 仅源码树内可用
 enable_fused.enable()             # 只融合 RMSNorm（改动面最小，最稳）
 enable_fused.enable(block=True)   # 再加残差 + LayerScale
 # enable_fused.enable(rmsnorm=True, swiglu=True, block=True)   # 全开
@@ -287,7 +290,7 @@ enable_fused.enable(block=True)   # 再加残差 + LayerScale
 
 **方式 B：显式调用**
 ```python
-import fused_cpu
+from scripts.lib import fused_cpu      # 仅源码树内可用
 assert fused_cpu.available()          # DLL 里必须有 cfused_* 导出，否则要重新编译
 
 # 残差 + LayerScale + RMSNorm 一步出（原来是两趟）
@@ -304,7 +307,7 @@ py -3.11 scripts/test/test_fused_kernels.py     :: 四个核 vs eager 对拍（�
 py -3.11 scripts/bench/bench_fused_final.py      :: 端到端（RMSNorm + 残差都走融合）
 py -3.11 scripts/bench/bench_fused_e2e3.py       :: v1/v2/v3 三种接法对比
 py -3.11 scripts/bench/bench_l3_vs_swiglu.py     :: 融合 vs 单独算（隔离对照）
-py -3.11 scripts/bench/bench_r5_threads.py       :: 线程数（本机 5 线程最优，6 反而慢 5.9%）
+py -3.11 scripts/bench/bench_r5_threads.py       :: 线程数（R5-4500U 上 5 线程最优，6 线程慢 5.9%）
 ```
 数值：与 eager `max|Δ| ~1e-7 ~ 1e-6`（fp32 累加顺序不同所致），
 `state_dict` 键名不变 ⇒ checkpoint 可安全互载。
@@ -445,7 +448,9 @@ fp32 absmax；16 个对称电平（码 0 = −1，码 15 = +1）。**精确 0 �
 
 - 只支持 **fp32 参数**；`blocksize` 编译期固定 256，传其它值直接报错
 - 它是**独立类**，不替换 `torch.optim.AdamW`；量化状态**不保证可复现轨迹**（同 seed 同数据，路径与 fp32 不同）
-- DLL 里没有 `coptimizer_update_4bit_blockwise_cpu` 时**导入即报错**，不会静默退回 8-bit
+- DLL 里没有 `coptimizer_update_4bit_blockwise_cpu` 时**不会报错**：自动走纯 torch 回退
+  （`BNB_ADAMW4BIT_FORCE_TORCH=1` 可强制该路径），当前版本也不打印提示 —— 想确认到底走没走
+  原生内核，用 `bitsandbytes.optim.adamw4bit.native_available()`
 - 发布状态：`0.50.2.dev3` 起的构建提供
 
 
@@ -507,12 +512,12 @@ uniform 让解码回到一次乘加。
   5.5538（与格式自身的值一致），LoRA 参数可训、loss 下降，基座不需要可微
 
 ```python
-from quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit：2.5 bit/权重
-from quantnbit import quantize as quantize_n, dequantize as dequantize_n   # 任意 N-bit
+from scripts.lib.quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit：2.5 bit/权重
+from scripts.lib.quantnbit import quantize as quantize_n, dequantize as dequantize_n   # 任意 N-bit
 
-packed, absmax, meta = quantize(w, block=64)        # 2-bit 打包（4 码/字节）
-w2 = dequantize(packed, absmax, *meta)
-print(bytes_per_weight(64))                         # 2.5
+packed, absmax, n, pad, shape = quantize(w, block=64)   # 2-bit 打包（4 码/字节），返回 5 个值
+w2 = dequantize(packed, absmax, n, pad, shape)
+print(bytes_per_weight(64))                             # 0.3125 字节 = 2.5 bit/权重
 
 packed3, absmax3, meta3 = quantize_n(w, bits=3, block=64)   # 3-bit
 w3 = dequantize_n(packed3, absmax3, meta3)
@@ -669,7 +674,7 @@ py -3.11 scripts/misc/train.py --flash auto --flash_threshold 0.6
 ### 5.3 冷参数读回（Python 接口）
 
 ```python
-from disk_balancer import DiskLoadBalancer, DiskBalancerConfig
+from bitsandbytes.disk_balancer import DiskLoadBalancer, DiskBalancerConfig
 balancer = DiskLoadBalancer(DiskBalancerConfig(mode="auto"))
 balancer.attach_model(model)      # 注册模型，自动检测冻结层冷参数
 balancer.start()
@@ -704,7 +709,7 @@ balancer.cleanup()                # 训练结束后删除缓存
 
 ```python
 import argparse
-from disk_balancer import add_flash_args, parse_flash_args
+from bitsandbytes.disk_balancer import add_flash_args, parse_flash_args
 
 parser = argparse.ArgumentParser()
 add_flash_args(parser)              # 为脚本注入 --flash 等相关参数
@@ -720,7 +725,7 @@ if cfg is not None:
 **方式二：直接构造配置对象（不经过命令行）**
 
 ```python
-from disk_balancer import DiskBalancerConfig, DiskLoadBalancer
+from bitsandbytes.disk_balancer import DiskBalancerConfig, DiskLoadBalancer
 
 cfg = DiskBalancerConfig(
     mode="auto",              # "auto" / "manual"
@@ -846,8 +851,8 @@ cl /O2 /utf-8 /DNOMINMAX /DNDEBUG tools\sector_mirror_gui.c /Fe:sector_mirror_gu
 gcc -O2 -o sector_mirror.exe tools\sector_mirror.c -ladvapi32
 ```
 
-> **注意**：两版均为 Windows 专用（依赖 Win32 内核 API）。**命令行版已在本机
-> （MSVC `cl`）编译通过并实测验证**：无参数列盘、源盘符自动解析到物理盘、稀疏镜像、
+> **注意**：两版均为 Windows 专用（依赖 Win32 内核 API）。**命令行版已在
+> Windows + MSVC `cl` 上编译通过并实测验证**：无参数列盘、源盘符自动解析到物理盘、稀疏镜像、
 > 进度显示均正常。**GUI 版**也编译通过，仅依赖 Windows 系统 DLL。不同系统/盘符组合
 > 请先小范围验证（稀疏文件在 FAT32 移动盘上可能不支持，建议 NTFS 移动盘）。
 

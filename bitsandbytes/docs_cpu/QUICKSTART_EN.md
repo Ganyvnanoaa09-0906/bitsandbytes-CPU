@@ -22,8 +22,8 @@ bitsandbytes-cpu help 8bitopt  # one section: the 8-bit optimizer
 bitsandbytes-cpu help 4bit     # one section: 4-bit layers on a CPU
 ```
 
-Section keys: `intro start 4bit qlora 8bitopt kernels toolkit threads memory gdn disks
-layers optim functional notes`.
+Section keys: `intro start 4bit qlora 8bitopt 4bitopt igpu quant23 avx512 kernels toolkit
+threads memory gdn disks layers optim functional notes`.
 
 `help`, `detect`, `doctor` and `version` **do not need torch**: this package deliberately
 does not depend on it (the name `torch` on PyPI is the CUDA build, about 2.5 GB), so a
@@ -46,7 +46,7 @@ large-model fine-tuning and reducing memory usage.
 
 | Component | Purpose | Installation |
 |---|---|---|
-| Python 3.11 | runtime environment | official installer |
+| Python **>= 3.10** (verified on 3.11) | runtime environment | official installer |
 | PyTorch **>= 2.6** (CPU build) | tensor computation core | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | This project | training acceleration & memory optimization | see "2. Build" |
 
@@ -100,10 +100,10 @@ no usable generic artifact for non-AVX2 machines yet (`--no-avx2` currently does
 see `TECHNICAL_GUIDE_EN.md` 6).
 
 **Cross-compilation**: `build_linux.sh` honours the `CC` / `CXX` environment
-variables, so a cross toolchain can be supplied. The script does not infer the
-target architecture, so probes such as `-march=native` reflect the host unless the
-relevant macros (e.g. `-D__AVX2__`) are passed explicitly — see
-`bash build_linux.sh --help`.
+variables, so a cross toolchain can be supplied — **there is no `--arch` switch**. The
+compile flags are pinned to explicit `-march=x86-64 -mavx2 -mfma -mf16c` (never
+`-march=native`: on an AVX-512 build host it silently turns the "AVX2 baseline" into
+AVX-512-only), so a cross toolchain only has to understand those flags.
 
 ### 2A.2 Android / Termux (ARM64)
 
@@ -184,7 +184,8 @@ set PYTHONIOENCODING=utf-8
 ### 4.1 Quantize frozen layers (reduce memory)
 
 ```python
-from sd_quant import apply_quant_frozen
+# Source tree only (scripts/video/); not shipped in the wheel
+from scripts.video.sd_quant import apply_quant_frozen
 n, saved = apply_quant_frozen(model, quant_dtype='8bit')
 print(f"quantized {n} layers, saved {saved//1048576} MB")
 ```
@@ -241,12 +242,14 @@ patch_transformers()        # MUST be called BEFORE loading the model
 ```
 
 **Purpose**: replace the slow Gated DeltaNet computation in Qwen3-Next/3.5 with the
-fused kernel provided by this project (approximately 35× faster).
+fused kernel provided by this project. Two figures, two scopes: **≈35x** on the
+single-layer forward+backward microbenchmark (T=1024); **~45x** end to end (backward
+728 s → seconds).
 
 ### 4.5 Background memory monitor (protect SSD)
 
 ```python
-from torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
+from bitsandbytes.torch_cpu_kit import start_mem_monitor, suspend_mem_monitor
 ev = start_mem_monitor(interval=10)     # check every 10 s
 ... training loop ...
 suspend_mem_monitor(ev)
@@ -262,7 +265,8 @@ trigger disk swap and frequent I/O), it prints `SWAP!` as a warning.
 ### 4.6 Quantized base direct training (true quantized storage + LSQ)
 
 ```python
-from quant_lora import QuantLinearTrainable
+# Source tree only (scripts/lib/); not shipped in the wheel
+from scripts.lib.quant_lora import QuantLinearTrainable
 import torch.nn as nn
 
 lin = nn.Linear(128, 96)
@@ -278,11 +282,12 @@ codes themselves are not updated. Use when memory is tight and "scale-only, no c
 update" is acceptable. This reuses the repo's `quantize_blockwise` / `quantize_4bit`
 and codebook interfaces.
 
-Unified training entry point (upper-level project):
+Unified training entry point (`scripts/misc/train.py` in this repo; `--base_model` and
+`--data_path` are both required):
 
 ```bat
-cd <repo-root>
-python scripts/misc/train.py --method quant_base --base_model <path> --quant_dtype nf4
+cd /d <clone path>
+py -3.11 scripts/misc/train.py --method quant_base --base_model <path> --data_path <jsonl> --quant_dtype nf4
 ```
 
 ### 4.7 EFST: MoE expert-specific fine-tuning (memory-saving)
@@ -291,7 +296,7 @@ python scripts/misc/train.py --method quant_base --base_model <path> --quant_dty
 freeze the rest, significantly reducing trainable parameters and memory.
 
 ```python
-from efst import EFSTConfig, apply_efst
+from bitsandbytes.efst import EFSTConfig, apply_efst
 
 # Approach A: auto-select the hottest top_k experts via calibration data
 config = EFSTConfig(
@@ -338,12 +343,14 @@ of its baseline, no room left). In eager mode `RMSNorm` is 6 aten operators
 | `fused_add_scale(x, y, scale=None)` | `x + scale * y` (`scale=None` degenerates to `x + y`) | `x + scale * y` |
 | `fused_add_scale_rmsnorm(x, y, scale, weight, eps=1e-6)` | `RMSNorm(x + scale*y)` in one pass | residual + norm, two passes |
 
-All four are `torch.autograd.Function` with **both forward and backward** — they drop
-straight into a training graph, no hand-written backward needed.
+The first three are independent `torch.autograd.Function` subclasses;
+`fused_add_scale_rmsnorm` is a composite wrapper over them. All four have **both
+forward and backward** — they drop straight into a training graph, no hand-written
+backward needed.
 
 **Option A: one-liner wiring (recommended, no model-code changes)**
 ```python
-import enable_fused
+from scripts.lib import enable_fused   # source tree only
 enable_fused.enable()             # RMSNorm only (smallest, safest change)
 enable_fused.enable(block=True)   # also residual + LayerScale
 # enable_fused.enable(rmsnorm=True, swiglu=True, block=True)   # everything
@@ -355,7 +362,7 @@ it also affects already-built instances, but a clear ordering is easier to debug
 
 **Option B: explicit calls**
 ```python
-import fused_cpu
+from scripts.lib import fused_cpu      # source tree only
 assert fused_cpu.available()          # the DLL must export cfused_*, otherwise rebuild
 
 # residual + LayerScale + RMSNorm in one pass (was two)
@@ -372,7 +379,7 @@ py -3.11 scripts/test/test_fused_kernels.py     :: all four kernels vs eager (fw
 py -3.11 scripts/bench/bench_fused_final.py      :: end to end (RMSNorm and residual both fused)
 py -3.11 scripts/bench/bench_fused_e2e3.py       :: three wiring variants compared
 py -3.11 scripts/bench/bench_l3_vs_swiglu.py     :: fused vs unfused, isolated
-py -3.11 scripts/bench/bench_r5_threads.py       :: thread count (5 is optimal here; 6 is 5.9% SLOWER)
+py -3.11 scripts/bench/bench_r5_threads.py       :: thread count (on R5-4500U, 5 is optimal; 6 is 5.9% slower)
 ```
 Numerics: `max|delta| ~1e-7 to 1e-6` vs eager (fp32 accumulation order only);
 `state_dict` keys unchanged, so checkpoints interload safely.
@@ -522,8 +529,10 @@ still 0 because its absmax is 0.
 - fp32 parameters only; `blocksize` is compiled in at 256 and any other value raises
 - it is a **separate class**, not a replacement for `torch.optim.AdamW`; quantised state does not
   promise reproducible runs (same seed and data still take a different path from fp32)
-- if the DLL does not export `coptimizer_update_4bit_blockwise_cpu`, **import fails loudly** instead
-  of falling back to 8-bit
+- if the DLL does not export `coptimizer_update_4bit_blockwise_cpu` there is **no error**:
+  it falls back to a pure-torch implementation (force it with
+  `BNB_ADAMW4BIT_FORCE_TORCH=1`) and prints nothing — check
+  `bitsandbytes.optim.adamw4bit.native_available()` to see which path ran
 - release status: available from the `0.50.2.dev3` build onward
 
 
@@ -587,18 +596,18 @@ difference is 0.0003 (inside noise), and uniform keeps decoding a multiply-add.
   base never needs to be differentiable
 
 ```python
-from quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit: 2.5 bits/weight
-from quantnbit import quantize as quantize_n, dequantize as dequantize_n   # any N-bit
+from scripts.lib.quant2bit import quantize, dequantize, bytes_per_weight      # 2-bit: 2.5 bits/weight
+from scripts.lib.quantnbit import quantize as quantize_n, dequantize as dequantize_n   # any N-bit
 
-packed, absmax, meta = quantize(w, block=64)        # 2-bit, 4 codes per byte
-w2 = dequantize(packed, absmax, *meta)
-print(bytes_per_weight(64))                         # 2.5
+packed, absmax, n, pad, shape = quantize(w, block=64)   # 2-bit, 4 codes/byte; returns 5 values
+w2 = dequantize(packed, absmax, n, pad, shape)
+print(bytes_per_weight(64))                             # 0.3125 bytes = 2.5 bits/weight
 
 packed3, absmax3, meta3 = quantize_n(w, bits=3, block=64)   # 3-bit
 w3 = dequantize_n(packed3, absmax3, meta3)
 ```
 
-⚠️ **Status: script-level components (repo root), not in the wheel**; they are the reference
+⚠️ **Status: script-level components (`scripts/lib/`), not in the wheel**; they are the reference
 implementation of the format and its measurements, not part of the training path.
 
 ### 4.13 AVX-512 builds (experimental)
@@ -770,7 +779,7 @@ py -3.11 scripts/misc/train.py --flash auto --flash_threshold 0.6
 ### 5.3 Read back cold parameters (Python interface)
 
 ```python
-from disk_balancer import DiskLoadBalancer, DiskBalancerConfig
+from bitsandbytes.disk_balancer import DiskLoadBalancer, DiskBalancerConfig
 balancer = DiskLoadBalancer(DiskBalancerConfig(mode="auto"))
 balancer.attach_model(model)      # register the model; auto-detect frozen cold params
 balancer.start()
@@ -806,7 +815,7 @@ balancer.cleanup()                # delete caches after training
 
 ```python
 import argparse
-from disk_balancer import add_flash_args, parse_flash_args
+from bitsandbytes.disk_balancer import add_flash_args, parse_flash_args
 
 parser = argparse.ArgumentParser()
 add_flash_args(parser)              # inject --flash etc. into your script
@@ -822,7 +831,7 @@ if cfg is not None:
 **Approach 2: construct the config object directly (no command line)**
 
 ```python
-from disk_balancer import DiskBalancerConfig, DiskLoadBalancer
+from bitsandbytes.disk_balancer import DiskBalancerConfig, DiskLoadBalancer
 
 cfg = DiskBalancerConfig(
     mode="auto",              # "auto" / "manual"
