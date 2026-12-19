@@ -12,7 +12,7 @@ dev16 修的是**测量与三处实现**，不是模型：
 1. 旧计时把 `Xt[idx] / Yt[idx]` 的花式索引取数留在计时区内、却不在任何分项里 —— 两个
    臂都付这笔钱（2048 宽时约 30 ms），比值被稀释。现在 batch 在计时前预取好。
 2. `gyT[n*B+b]` 与 `pT[k*N+n]` 是**散写转置**：实测 lossgrad 21.8 ms，其中转置占 18.6
-   ms。改成 16x16 分块（本机 max_work_group_size 只有 256，32x32 会 INVALID_WORK_GROUP
+   ms。改成 16x16 分块（R5-4500U 的 max_work_group_size 只有 256，32x32 会 INVALID_WORK_GROUP
    _SIZE），逐位对拍一致，21.8 → 8.1 ms；adam 27 → 16.3 ms。
 3. loss 归约原来是**单工作组**扫 420 万元素（约 22 ms，且没被计时）。改成两阶段（512
    组部分和 + 一组收尾）后 0.9 ms，分项与整步终于对得上账。
@@ -83,8 +83,17 @@ queue = cl.CommandQueue(ctx)
 mf = cl.mem_flags
 qp = ctypes.c_void_p(int(queue.int_ptr))
 
+# 两个转置 kernel 用 16x16 = 256 个工作项；设备若更小，会在 enqueue 时抛
+# INVALID_WORK_GROUP_SIZE（不是崩溃，但栈里看不出原因）。提前说清楚。
+_max_wg = ctx.devices[0].max_work_group_size
+if _max_wg < 256:
+    raise SystemExit(
+        f"{ctx.devices[0].name}: max_work_group_size={_max_wg} < 256，"
+        "16x16 转置分块无法启动；请把 T 改成 8（8x8=64）后重试"
+    )
+
 KER = r"""
-/* 16x16 分块：本机 max_work_group_size = 256，这一格正好占满一个工作组。
+/* 16x16 分块：R5-4500U 的 max_work_group_size = 256；更小的设备会提前报错，这一格正好占满一个工作组。
    转置那一半是世界内存里合并的写法，散写版本实测 18.6 ms，这里 3.3 ms。 */
 #define T 16
 

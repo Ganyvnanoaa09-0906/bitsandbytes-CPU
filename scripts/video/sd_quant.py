@@ -9,11 +9,14 @@
     dequant 再算 dx（不保存 fp32 权重，峰值内存=量化权重+一份临时）。
   * cache=True：首次 dequant 缓存 fp32（速度拉满、内存=量化+缓存双份）。
 
-用法::
+  用法::
 
-    from sd_quant import apply_quant_frozen
-    n, saved = apply_quant_frozen(unet, quant_dtype='8bit', cache=False,
-                                  exclude_names=("to_q", "to_v", "to_k", "to_out"))
+      from sd_quant import apply_quant_frozen
+      n, saved = apply_quant_frozen(unet, quant_dtype='8bit', cache=False)
+
+  哪些层会被量化由 requires_grad 自动决定：冻结的（requires_grad=False）
+  Linear/Conv2d 全部量化，要训的（requires_grad=True）自动跳过，不需要知道层名。
+  exclude_names 仍可按名字额外排除（可选）。
 
 实测（R5-4500U, bk-sdm-small, 512px）：
   8bit 冻结层: 权重 1.84GB -> 0.46GB (-75%)，单步 ~1.3x，峰值内存显著下降。
@@ -259,10 +262,16 @@ class QuantFrozenLinear(nn.Module):
 def apply_quant_frozen(module: nn.Module, quant_dtype: str = "8bit", cache: bool = False,
                        exclude_names: tuple[str, ...] = (),
                        verbose: bool = False) -> tuple[int, int]:
-    """递归替换 nn.Conv2d/nn.Linear 为量化冻结版（不碰 exclude 名字的模块）。
+    """递归替换 nn.Conv2d/nn.Linear 为量化冻结版。
 
-    exclude 支持带后缀的目标名（如 "to_out.0" 会匹配 ModuleList "to_out" 的
-    首个元素——按首段名字段匹配）。返回 (替换层数, 节省字节数)。
+    哪些层算「冻结」不用填：只看 requires_grad。
+      * requires_grad=True 的 Linear/Conv2d（要训的层）→ 原样保留，不量化；
+      * requires_grad=False 的（冻结的层）→ 量化为 QuantFrozenLinear/Conv2d。
+    所以先设好 requires_grad（例如 model.requires_grad_(False) 再打开要训的
+    LoRA/层），然后直接 apply_quant_frozen(model) 即可，不需要 exclude_names。
+
+    exclude_names 仍支持按名字额外排除（可选；带后缀的目标名如 "to_out.0"
+    按首段名匹配 ModuleList "to_out" 的首个元素）。返回 (替换层数, 节省字节数)。
     """
     if not _BNB_OK:
         raise RuntimeError("bitsandbytes (CPU fork) 不可用，无法量化冻结层")
@@ -275,13 +284,27 @@ def apply_quant_frozen(module: nn.Module, quant_dtype: str = "8bit", cache: bool
         head = name.split(".")[0]
         return head in ex_heads
 
+    def trainable(child: nn.Module) -> bool:
+        """这个（子）模块里只要有一个要训的参数，整块就不量化。
+
+        用 recurse=True 也覆盖 PEFT 包装的 Linear（LoRA 参数在子模块里）。
+        """
+        return any(p.requires_grad for p in child.parameters())
+
+    skipped = 0
+
     def _walk(m, prefix: str):
-        nonlocal n, saved
+        nonlocal n, saved, skipped
         for child_name, child in list(m.named_children()):
             full = f"{prefix}.{child_name}" if prefix else child_name
             if hit(child_name):
                 continue
             if isinstance(child, nn.Conv2d) and not isinstance(child, QuantFrozenConv2d):
+                if trainable(child):
+                    skipped += 1
+                    if verbose:
+                        print(f"  [keep] {full}: requires_grad=True (trainable, not quantized)")
+                    continue
                 wbytes = child.weight.numel() * 4
                 q = QuantFrozenConv2d(child, quant_dtype=quant_dtype, cache=cache)
                 qbytes = q.wq.numel() * q.wq.element_size() + q.state.absmax.numel() * 4
@@ -294,6 +317,11 @@ def apply_quant_frozen(module: nn.Module, quant_dtype: str = "8bit", cache: bool
                 continue
             if isinstance(child, nn.Linear) and not isinstance(child, QuantFrozenLinear) \
                     and not isinstance(child, torch.nn.modules.linear.NonDynamicallyQuantizableLinear):
+                if trainable(child):
+                    skipped += 1
+                    if verbose:
+                        print(f"  [keep] {full}: requires_grad=True (trainable, not quantized)")
+                    continue
                 wbytes = child.weight.numel() * 4
                 q = QuantFrozenLinear(child, quant_dtype=quant_dtype, cache=cache)
                 qbytes = q.wq.numel() * q.wq.element_size() + q.state.absmax.numel() * 4
@@ -309,4 +337,12 @@ def apply_quant_frozen(module: nn.Module, quant_dtype: str = "8bit", cache: bool
 
     n, saved = 0, 0
     _walk(module, "")
+    if verbose and n == 0 and skipped > 0:
+        print("  [quant] 没有层被量化：所有 Linear/Conv2d 的 requires_grad 都是 True（全参微调）。")
+        print("          全参不需要 apply_quant_frozen（没有冻结层可量化）；"
+              "省内存可改用 bnb.optim.AdamW8bit / AdamW4bit（优化器状态 8/4-bit）。")
+        print("          想用量化换权重内存：先 model.requires_grad_(False) 冻结基座，"
+              "再打开要训的部分（LoRA / quant_base / 解冻 fc2 等）。")
+    elif verbose and n == 0:
+        print("  [quant] 没有找到可量化的 nn.Linear/nn.Conv2d 层")
     return n, saved

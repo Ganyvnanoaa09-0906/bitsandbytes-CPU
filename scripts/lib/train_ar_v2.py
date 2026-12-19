@@ -134,7 +134,7 @@ def build_optimizers(a, model):
     if name == 'adamw4bit':
         variant = '4bit'
         return [_adam(model.parameters())]
-    if name != 'muon':
+    if name not in ('muon', 'muon4bit'):
         return [_adam(model.parameters())]
     muon_p, adam_p = [], []
     for n, p in model.named_parameters():
@@ -147,8 +147,13 @@ def build_optimizers(a, model):
     ns_it = int(getattr(a, 'ns_iters', 5) or 5)
     print('[muon] %d 个 2D 权重走 Muon（NS=%d）· %d 个其余走 Adam(%s)'
           % (len(muon_p), ns_it, len(adam_p), variant), flush=True)
-    return [Muon(muon_p, lr=float(getattr(a, 'muon_lr', 0.02)), ns_iters=ns_it,
-                  weight_decay=float(getattr(a, 'muon_wd', 0.0) or 0.0)),
+    if name == 'muon4bit':
+        from bitsandbytes.optim import Muon4bit as _MuonCls
+        print('[muon] Muon4bit：动量 buf 用 4-bit blockwise（≈0.52 B/参）', flush=True)
+    else:
+        _MuonCls = Muon
+    return [_MuonCls(muon_p, lr=float(getattr(a, 'muon_lr', 0.02)), ns_iters=ns_it,
+                     weight_decay=float(getattr(a, 'muon_wd', 0.0) or 0.0)),
             _adam(adam_p)]
 
 
@@ -271,7 +276,7 @@ def main():
     # ★ H3 实验用：Muon 的 Newton-Schulz 迭代次数。默认 5（原文与基线）。
     # 第二轮微基准：5→3 每步省 763 ms（优化器 2562→1799 ms），但 512×512 更新的条件数
     # 从 27 涨到 320。是否可接受只能在训练里测，见 research/ns_iterations.md。
-    ap.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon', 'adamw4bit'],
+    ap.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon', 'adamw4bit', 'muon4bit'],
                     help='adamw = 现有行为（默认）；muon = 2D 权重走 Muon，其余走 Adam；'
                          'adamw4bit = 4-bit blockwise AdamW（状态 ≈ n/2 字节 + absmax/256）')
     # ---- dev13：极低 bit 训练（CLI 优先于 AR_QAT_* 环境变量）----

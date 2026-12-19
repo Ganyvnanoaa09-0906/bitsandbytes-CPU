@@ -119,7 +119,7 @@ PYTHONPATH=<repo>/bitsandbytes:<repo> python3 -m pytest <同上> -q   # 21 passe
 原生 vs torch 一致性、**LoRA 梯度逐位对比**、no_grad 路径一致性、convert 行为、30 步收敛。
 
 ## 7. 并发特性
-q3bit 是 **CPU** 特性，torch 默认吃满全部核心（本机 6/6）。
+q3bit 是 **CPU** 特性，torch 默认吃满全部核心（R5-4500U 6/6）。
 因此"并发"不是白得算力，而是**分时**：
 
 | 配置 | 步时 | 相对 |
@@ -130,3 +130,62 @@ q3bit 是 **CPU** 特性，torch 默认吃满全部核心（本机 6/6）。
 
 ⇒ **q3 长跑不要叠加 CPU 重活**；也**不要**为了"腾核"把 torch 线程数调低（更糟）。
 要并发获益，应把并行工作放在 **iGPU** 上（那条路径 CPU 是闲的）。
+
+## 8. 可训练的 q3 基座：quant_base + LSQ（dev16 新增，冒烟级）
+
+`QuantLinearTrainable` 多了一档 `quant_dtype="q3"`：权重真存成 q3bit 的 3-bit 块
+（3 字节/8 权重 + 每 64 个一个 fp32 absmax，无码本），fp32 master 不驻留；唯一可训练参数是
+per-block absmax（LSQ）：
+
+```
+w = code * (absmax / 3.5) - absmax,   code ∈ [0, 7]
+```
+
+⚠️ forward **不能走 `q3bit.dequantize_3bit`** —— 它会进 native kernel，autograd 断在 ctypes 边界。
+`quant_lora` 用同式的纯 torch 解包（数值对拍 1.49e-08）。
+
+```python
+from scripts.lib.peft_backends import apply_method
+apply_method(model, "quant_base", quant_dtype="q3")
+# 或：python train.py --method quant_base --quant_dtype q3 --base_model <path>
+```
+
+单元测试（`test_quant_base.py` 加 q3 后全绿）：48 KB → 5.2 KB（省 **89.1%**），对拍官方 dequant
+max|Δ| = 1.49e-08，scale 梯度范数 133.6（梯度确实流进 absmax）。
+
+训练冒烟（ToyLM，296,192 参数，30 步，AdamW lr=1e-3，4 线程）：
+
+| mode | loss0 | loss30 | ms/step | trainable | weight MB |
+|---|---|---|---|---|---|
+| fp32 | 5.0095 | **0.0079** | 13.94 | 296,192 | 1.18 |
+| 8bit LSQ | 5.0101 | 4.4845 | 13.04 | 18,752 | 0.29 |
+| **q3 LSQ** | 5.0135 | 4.0897 | 15.48 | 22,016 | **0.12** |
+| **q2 LSQ** | 5.0841 | 3.9650 | 13.44 | 22,016 | **0.09** |
+
+q3 权重 **9.72× 小于 fp32**、步时 1.11× fp32；**但 loss 几乎不动**（8bit LSQ 也一样）。
+这里的「全参」只学每 64 个权重一个 absmax，码字冻结 —— 管线和内存收益是实的，学习能力受限。
+精度怎么办（换可训练项 / STE 更新码字 / 调 absmax 初始化与学习率）尚未决定。
+
+同一套 `QuantLinearTrainable` 也接了 **q2（`quant_dtype="q2"`，NF2 四级电平，每字节 4 个码）**：
+权重 2.5 bit/元素（打包 + 每 64 一个 fp32 absmax），电平取 quant2bit 的 NF2 表，无码本、只学 absmax。
+单元测试 48 KB → 3.8 KB（省 92.2%），重构与 quant2bit.dequantize 对拍 max|Δ| = 0；
+scale 梯度范数 155.6。ToyLM 30 步：5.0841 → 3.9650（0.09 MB，13.6× 小于 fp32，步时 1.06×）。
+⚠️ 2-bit 仍是 experimental（quant2bit 是脚本级组件，未进 wheel）。
+
+**200 步补测**（同一 ToyLM）：fp32 0.0002 / 8bit LSQ 0.0222 / q3 LSQ 0.0090 / q2 LSQ 0.0067
+⇒ 30 步「loss 几乎不动」只是步数太短；给够步数四档都能收敛（LSQ 只学 absmax 也学得动）。
+
+**真实 32×32 AR 上试了一把（2026-12-19）**：`_ar32_v3_20k_BEST.pt`（step 8000，30.5M，val 554 条）
+
+| | val CE | vs fp32 |
+|---|---|---|
+| fp32 | 4.25650 | — |
+| quant_base(q2) PTQ | 4.56842 | **+0.3119（+7.3%）** |
+| + LSQ 30 步（lr 1e-4, bs 8, AdamW）| **4.45458** | **+0.1981** |
+| + LSQ 60 步（lr 1e-4, bs 4，from scratch 同 init）| **4.44089** | **+0.1844** |
+
+- 权重内存省 119.3 MB；trainable 1,143,816（scale 530,056 + bias + 未量化的 embedding / row / col / norm）
+- LSQ 30 步回收了 0.312 里的 0.114（≈37%）；60 步（bs4）到 4.44089（回收 ≈41%），收益递减
+- ⚠️ bs8 的 60 步跑了两次都撞「低虚拟内存」：T=1024/B=8 的 attention 激活每层 268 MB ⇒ VM 13.2 GB（事件 2004）；改 bs4 后 VM 11.2 GB、60 步 613 s 跑通
+- 注：这一路 AdamW 更新的是**所有 requires_grad 参数**（quant 层内 = absmax + bias，另有未量化的 embedding/norm）——
+  上文「只学 absmax」指的是量化层内部

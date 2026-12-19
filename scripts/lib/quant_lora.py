@@ -279,10 +279,15 @@ class QuantLinearTrainable(nn.Module):
     """量化基座直接训练 —— 真量化存储 + LSQ 可学习标度（R7）。
 
     与旧伪量化（fp32 master 驻留、不减内存）不同，本版把基座权重真正存成
-    8bit/NF4/FP4 码字，fp32 master 权重不再驻留：
+    8bit/NF4/FP4/q3 码字，fp32 master 权重不再驻留：
 
       - 8bit：权重 1 B/元素，省 75%
       - 4bit(nf4/fp4)：权重 0.5 B/元素，省 87.5%
+      - q3：3 bit/元素 + 每 64 个一个 fp32 absmax ≈ 0.44 B/元素，省 89%
+
+    q3 用的是 bitsandbytes.q3bit 的块对称 3-bit 布局（3 字节/8 权重，无码本）：
+    ``w = code * (absmax/3.5) - absmax``，code ∈ [0,7]。梯度只流进 absmax（LSQ），
+    而 absmax 同时出现在一次项和常数项里，所以它对 loss 的导数是 ``Σ(∂L/∂w)·(code/3.5 - 1)``。
 
     训练时仅学习 per-block 标度 ``scale``（LSQ，Learned Step-size Quantization）：
 
@@ -301,7 +306,23 @@ class QuantLinearTrainable(nn.Module):
         self.quant_dtype = quant_dtype
 
         w = weight.detach().float()
-        if quant_dtype in ("8bit", "int8"):
+        if quant_dtype in ("q2", "q2bit"):
+            from quant2bit import quantize as _q2_quantize, nf_table
+
+            self.blocksize = blocksize or 64
+            packed, absmax, _n0, _pad0, _shape0 = _q2_quantize(w, block=self.blocksize)
+            self.register_buffer("wq", packed)                              # 2-bit 打包码（4 个/字节，冻结）
+            self.register_buffer("code", torch.from_numpy(nf_table(2)).float())  # NF2 四级电平
+            self.scale = nn.Parameter(absmax.detach().float().clone())      # per-block absmax（LSQ）
+        elif quant_dtype in ("q3", "q3bit"):
+            from bitsandbytes import q3bit
+
+            self.blocksize = blocksize or 64
+            wq, absmax = q3bit.quantize_3bit(w, block=self.blocksize)
+            self.register_buffer("wq", wq)                              # 3-bit 打包码（冻结）
+            self.register_buffer("code", None)                          # 3-bit 无码本
+            self.scale = nn.Parameter(absmax.detach().float().clone())  # per-block absmax（LSQ）
+        elif quant_dtype in ("8bit", "int8"):
             self.blocksize = blocksize or 256
             wq, state = quantize_blockwise(w.reshape(-1), blocksize=self.blocksize)
         elif quant_dtype.startswith(("nf4", "fp4")):
@@ -311,9 +332,10 @@ class QuantLinearTrainable(nn.Module):
         else:
             raise ValueError(f"unsupported quant_dtype: {quant_dtype!r}")
 
-        self.register_buffer("wq", wq)                                  # uint8 码字（冻结）
-        self.register_buffer("code", state.code.float().clone())        # 码本（与量化内核一致）
-        self.scale = nn.Parameter(state.absmax.detach().float().clone())  # LSQ 可学习标度
+        if quant_dtype not in ("q3", "q3bit", "q2", "q2bit"):
+            self.register_buffer("wq", wq)                              # uint8 码字（冻结）
+            self.register_buffer("code", state.code.float().clone())    # 码本（与量化内核一致）
+            self.scale = nn.Parameter(state.absmax.detach().float().clone())  # LSQ 可学习标度
 
         if bias is not None:
             self.bias = nn.Parameter(bias.detach().float().clone())
@@ -322,6 +344,22 @@ class QuantLinearTrainable(nn.Module):
 
     def _dequant(self) -> torch.Tensor:
         n = self.out_features * self.in_features
+        if self.quant_dtype in ("q2", "q2bit"):
+            # 4 个 2-bit 索引/字节（最低位在前，与 quant2bit 一致）；w = NF2[idx] * absmax
+            p = self.wq.reshape(-1).long()
+            idx = torch.stack([p & 3, (p >> 2) & 3, (p >> 4) & 3, (p >> 6) & 3],
+                              dim=1).reshape(-1)[:n]
+            codes = self.code[idx]
+            am = self.scale.repeat_interleave(self.blocksize)[:n]
+            return (codes * am).reshape(self.out_features, self.in_features)
+        if self.quant_dtype in ("q3", "q3bit"):
+            from bitsandbytes import q3bit
+
+            # code∈[0,7]，中心 3.5：w = code*(absmax/3.5) - absmax（与 q3bit._dequantize_torch 一致）
+            # 这里不能走 q3bit.dequantize_3bit：它会进 native kernel，autograd 断在 ctypes 边界。
+            codes = q3bit.unpack_3bit(self.wq, self.blocksize).reshape(-1)[:n].float()
+            am = self.scale.reshape(-1).repeat_interleave(self.blocksize)[:n]
+            return (codes * (am / 3.5) - am).reshape(self.out_features, self.in_features)
         if self.quant_dtype in ("8bit", "int8"):
             codes = self.code[self.wq.reshape(-1).long()]               # [n]
         else:
@@ -337,10 +375,11 @@ class QuantLinearTrainable(nn.Module):
         return F.linear(x, self._dequant(), self.bias)
 
     def quant_weight_bytes(self) -> int:
-        """本层量化基座实际占用的内存字节（码字 + 标度 + 码本）。"""
+        """本层量化基座实际占用的内存字节（码字 + 标度 + 码本；q3 无码本）。"""
+        code_bytes = 0 if self.code is None else self.code.numel() * self.code.element_size()
         return (self.wq.numel() * self.wq.element_size()
                 + self.scale.numel() * self.scale.element_size()
-                + self.code.numel() * self.code.element_size())
+                + code_bytes)
 
     def extra_repr(self) -> str:
         return (f"out={self.out_features}, in={self.in_features}, "

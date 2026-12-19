@@ -343,6 +343,55 @@ strength of the slow device, is async splitting worthwhile — and then it must 
 block-level / one-sync-per-step, avoiding per-operator syncs that give the gain back to
 queue draining.
 
+**0.83x is not folklore, it is a computable criterion (dev16 note, not yet measured)**: let the
+iGPU be r times the CPU, the whole batch take T on the CPU, and concurrency slow both sides by
+a factor c. The optimal split gives the iGPU r/(r+1) and the wall time becomes c*T/(r+1), so
+against "everything on the iGPU" (T/r) the gain is
+
+```
+gain = (r+1) / (r*c)        => concurrency only pays when c < 1 + 1/r
+```
+
+Here r ~ 2.4 (CLBlast, measured in dev16) requires c < 1.42; the DML run measured c ~ 1.6,
+giving `(3+1)/(3*1.6) ~ 0.83` -- the same 0.83x as the table. **The faster the device, the
+harder concurrency is to justify**: larger r leaves less room for c. That is also the
+quantitative reason this direction gets less attractive as iGPUs (or upstream kernels) get
+faster. Handoff cost is separate, additive, and **worse than estimated** (dev16 E1 on the
+R5-4500U/gfx90c): one layer's 16.8 MB costs D2H 4.12 / H2D 3.67 ms, about **3.9 ms per layer**
+-- not the 2.3 ms a 14.7 GB/s assumption gives, because a single copy only reaches ~4.3 GB/s
+(pageable-host staging, not DDR4 bandwidth). Over 32 layers that is **119 ms per step**, larger
+than the whole compute step (96.8 ms), so layer-by-layer hand-off is dead. One reusable lesson:
+**the copy must use its own command queue** -- a D2H queued behind the compute stream measured
+31.58 ms (waiting for the GEMM ahead of it) and dropped to 3.93 ms on a separate queue.
+
+**Contention is not the main blocker (A.19 reconciliation)**: A.19 ran concurrency with
+device-resident buffers and zero host round trips, and the iGPU lost only **1.5%** while the CPU
+lost 4% -- 858 GFLOPS combined, about 2.8x the CPU alone. So a ceiling does exist; what stops
+training from reaching it is the **dependency chain plus hand-off traffic** (E1's 3.9 ms/layer,
+E2's effective r = 0.57), not L3. The historical c ~ 1.6 came from a memory-heavy mixed load and
+is not a universal constant. The CPU baseline also has to be quoted per-process: a single process
+with 6 BLAS threads gives 182 GFLOPS, while 6 processes x 1 thread reach 250-305.
+
+**Microbatch data parallelism is now measured** (dev16 E2, 1024x1024 / batch 2048 / 10 steps):
+6-thread CPU-only 75.9 ms/step (113 GFLOPS); 6-thread CPU plus an iGPU shard running truly
+concurrently 74.0 ms/step (116 GFLOPS) = **1.03x**; 3-thread CPU plus iGPU 91.0 ms/step, i.e.
+**17% slower** than 3-thread CPU alone (84.6). So splitting does not clear the 1.15 bar and is
+**not worth it on this machine**. The reason is not GEMM throughput but transfer dominance: each
+step uploads a 4.2 MB weight matrix and downloads 8.4 MB of activations while dW stays on the CPU,
+so the effective end-to-end ratio is r = 0.57, far below the 2.4 of a pure GEMM -- the formula
+below must use the effective r, never the GEMM peak.
+
+WARNING: **that criterion holds on a 15 W APU and flips on a desktop part.** The same record's
+A.95 round (i5-10400 + UHD 630, 65 W desktop) measured the iGPU keeping **0.80** of its
+throughput while the CPU is saturated (the 4500U keeps only 0.25-0.37), and the CPU running
+**1.10x faster** while the iGPU is busy -- but on that machine the CPU's fp32 is **2-3x** the
+iGPU's fp16 (r ~ 0.4-0.5, the opposite of 2.4 here). Substituting c_gpu=1.25, c_cpu=0.91,
+r=0.45 gives an optimal split of 25% to the iGPU and a wall time of about **0.68 T => 1.47x**.
+So "concurrency does not pay for training" **must carry its platform**: false on a 15 W APU
+with a shared power budget (0.83x), possibly true on a 65 W desktop (the record projects
+1.3-1.5x, but **no end-to-end training re-measurement exists on the i5 yet**). The deciding
+experiment belongs on the i5; repeating it on the 4500U only reproduces a known negative.
+
 **Final form**: `scripts/misc/train.py --igpu` is now a **block-level resident executor** (off by
 default): enabled when tokens per step ≤ `GPU_SCHED_MAX_TOKENS` (default 256), the fp32
 base ≤ a RAM-adaptive limit (16GB→7000MB, 12GB→5250MB, 8GB→3500MB), the startup GEMM
@@ -397,7 +446,7 @@ workgroup (22 ms, untimed). After the fixes the 2048 phase breakdown is
 `gemm_fwd 31.2 - gemm_dW 30.8 - adam 16.1 - loss+reduce 8.9 - upload 10.0 ms`.
 
 **When to use the iGPU**: M=1 belongs to the CPU; **M>=64 belongs to the iGPU (about 2x)**.
-**Concurrency is not the answer**: the iGPU retains 40-54% and the CPU 53-61% (shared L3 thrashed). **Caveat (2026-12-06 recheck):** retention is not a constant — the recorded run kept 54%/53% and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` measured 94%/80% (iGPU alone at only half the earlier throughput) and projected 1.73x > 1.11x. The recommendation stands (the gain is not robust), but the numbers must always carry the iGPU clock state they came from (see QUICKSTART §4.11), so
+**Concurrency is not the answer**: the iGPU retains 40-54% and the CPU 53-61% (shared L3 thrashed). **Caveat (2026-12-06 recheck):** retention is not a constant — the recorded run kept 54%/53% and projected 1.1-1.3x vs 1.51x sequential, but re-running `igpu_overlap_probe.py` measured 94%/80% (iGPU alone at only half the earlier throughput) and projected 1.73x > 1.11x. The recommendation stands (the gain is not robust), but the numbers must always carry the iGPU clock state they came from (see QUICKSTART §4.10), so
 concurrency gives 1.1-1.3x against 1.51x sequential.
 
 **Applicability**: experimental, script-level, not in the wheel; iGPU training pays only on layers with

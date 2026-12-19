@@ -39,6 +39,99 @@ synchronisations into one (enqueue everything, read the loss back a step later) 
 *slower* — 102.2 ms vs 99.9 ms at 2048 wide — so the step is not host-sync bound and the
 per-phase sync stays.
 
+**Also in dev16 (2026-12-16 .. 19): concurrency closed with numbers; q3 and q2 get a trainable path; OOBE fix.**
+
+* **CPU + iGPU microbatch data-parallel: 1.03x -- not worth it on the R5-4500U.** 1024x1024 /
+  batch 2048 / 10 steps, one process, 6 threads: CPU-only 75.9 ms/step (113 GFLOPS); CPU 6T
+  plus an iGPU shard running concurrently 74.0 ms/step = **1.03x**; CPU 3T + iGPU 91.0 ms/step,
+  17% slower than 3T CPU alone. The shard is transfer-dominated (4.2 MB of weights up, 8.4 MB
+  out per step, dW still on the CPU), so the effective iGPU/CPU ratio is 0.57, not the 2.4x
+  of a pure GEMM. The pure-GEMM ceiling does exist (A.19: the iGPU keeps 98.5% of its
+  throughput under a 6-process CPU load), so the blocker is the dependency chain and the
+  hand-off traffic, not L3.
+* **The hand-off measurement that settles layer-by-layer pipelining.** One layer's 16.8 MB
+  activation costs 4.12 ms down / 3.67 ms up (pageable host memory, ~4.3 GB/s); 32 layers is
+  119 ms/step, more than the whole compute step (96.8 ms). And the copy **must** use its own
+  command queue: queued behind the compute stream a D2H took 31.58 ms; on a separate queue
+  3.93 ms. `scripts/igpu/igpu_handoff_cost.py` (E1) and `scripts/igpu/igpu_microbatch_split.py`
+  (E2) reproduce both; `CONCURRENCY_DESIGN.md` has the derivations and the A.19 reconciliation
+  (quote every GFLOPS with its shape, batch, whether transfers are included and the timing scope).
+* **q3 gets a trainable path: `quant_dtype="q3"` in `QuantLinearTrainable`** (LSQ scales only,
+  codes frozen): packed 3-bit blocks + per-block absmax, no codebook, no fp32 master.
+  `train.py --method quant_base --quant_dtype q3`. Unit test: 48 KB -> 5.2 KB (89.1% saved),
+  dequant matches q3bit to 1.5e-08, the scale gradient flows. 30-step smoke (ToyLM, 296K
+  params): fp32 5.01 -> 0.008; q3 LSQ 5.01 -> 4.09 -- the memory win is real, but only the
+  per-block scale learns (the codes are frozen), so quality is an open question.
+  See Q3BIT_STABLE.md section 8.
+* **`quant_base` also accepts `quant_dtype="q2"`** (NF2 2.5-bit codebook + LSQ absmax, the same
+  QuantLinearTrainable path): 48 KB -> 3.8 KB (92.2% saved), dequant matches quant2bit to 0.
+  ToyLM: 5.08 -> 3.97 at 30 steps, 0.0067 at 200 steps (q3 LSQ 0.0090, 8bit LSQ 0.0222, fp32 0.0002)
+  -- so the "LSQ only learns the scale" limitation was a 30-step artefact. 2-bit stays experimental.
+  On the real 32x32 AR (30.5M, val 4.25650): q2 PTQ 4.56842 (+0.3119), 4.45458 after 30 LSQ steps
+  (recovers ~37% of the gap); 60 steps at bs 4 -> 4.44089 (+0.1844); weight memory -119.3 MB.
+
+* **OOBE: quantize frozen layers by `requires_grad`, no layer names.** `sd_quant.apply_quant_frozen()`
+  now quantizes only Linear/Conv2d whose parameters are frozen (`requires_grad=False`) and leaves
+  trainable ones -- including PEFT-style `nn.Linear` wrappers with trainable LoRA params -- untouched
+  in fp32. `exclude_names` remains optional for backward compatibility. A fully trainable model
+  quantizes nothing and returns `(0, 0)`; `verbose=True` points at `AdamW8bit` / `AdamW4bit` instead.
+  Docs: QUICKSTART section 4.1 (zh/en); stale path placeholders removed.
+  Test: `scripts/test/test_quant_frozen_auto.py` (6 checks; ALL PASS n=1, n2=1, n3=1, n4=0).
+
+* **OOBE (2): EFST no longer needs expert numbers or a forward lambda.** `collect_expert_usage()`
+  now feeds a Mapping batch as `model(**batch)` when `calibration_forward_fn` is omitted, so the
+  auto `top_k` path needs only `EFSTConfig(top_k=2, calibration_dataloader=loader, ...)`.
+  QUICKSTART section 4.7 (zh/en) now leads with auto-selection and demotes manual `expert_indices`
+  to advanced use. New test `scripts/test/test_efst_dictbatch.py` (auto top-2
+  `{'moe.experts': ['0','3']}`, trainable 34856 -> 8384; manual path still works); existing
+  `test_efst_full` 5/5 and `test_efst_regressions` PASSED; check_docs PASS.
+
+* **The DirectML (DML) path is removed; OpenCL/CLBlast is the only iGPU route.** Deleted 13 files
+  (scripts/lib/gpu_scheduler.py, scripts/lib/infer_backend.py, scripts/bench/bench_dml.py, the
+  bench_igpu_* benches, ...) and the `--igpu*` / `--infer-device` branches in train.py and the
+  latent-diffusion scripts. QUICKSTART section 4.8 is gone and later sections are renumbered;
+  README / TECH_REPORT / TECHNICAL_GUIDE cross-references updated.
+
+* **4-bit optimizer families beyond AdamW.** New `bitsandbytes/optim/blockwise4bit.py`:
+  `Lion4bit`, `SGD4bit` (momentum), `RMSprop4bit`, `Adagrad4bit`, `AdEMAMix4bit`, sharing the 4-bit
+  blockwise packing (16 levels, 256-absmax) and the native `coptimizer_update_4bit_blockwise_cpu`
+  kernel (optimizer_id 1..5; torch fallback mirrors the kernel formula). State: one-state
+  families ~0.52 B/param (n=1000 -> 516 B), AdEMAMix4bit ~1.54 B/param (1548 B). Test
+  `scripts/test/test_optim4bit_families.py` (native == torch max|dp| = 0.0, 5 families, loss all
+  decrease; AdamW4bit regression OK). QUICKSTART section 4.11 (zh/en) now leads with the family.
+
+* **Muon4bit: a 4-bit momentum buffer for Muon.** New `bitsandbytes/optim/muon4bit.py` -- pure-torch
+  `Muon4bit` (+ `zeropower_via_newtonschulz5`) mirroring the fp32 Muon semantics (lr .02, mom .95,
+  ns 5, wd 0). Only the momentum buffer uses the 4-bit block layout: ~0.52 B/param (33792 vs
+  262144 B = 7.76x less state). Newton-Schulz amplifies rounding: 20-step drift 11.7% vs fp32
+  Muon, loss within 2.8% at 200 steps. `train_ar_v2.py --optimizer muon4bit`; test
+  `scripts/test/test_muon4bit.py` ALL PASS; QUICKSTART section 4.11 (zh/en).
+
+* **QUICKSTART gets a video-generation entry (section 4.14, zh/en).** AnimateDiff 5D inference
+  (`python scripts/lib/video_e2e.py smoke --profile infer`) and the training smoke
+  (`python scripts/train/train_diffusion.py --video_selftest --method animatediff_lora`), with the
+  status labels (inference verified; training loop-verified only, no learned-motion evidence yet)
+  and the three mandatory traps; points at VIDEO_GUIDE.md. Also closed the section-number gap left
+  by the DML removal (AVX-512 is 4.13 again).
+
+* **G3: can a video LoRA learn *motion*? Tested and (so far) no.** Training windows are 3x less
+  dynamic than base AnimateDiff generation (pixel MAD 6.06 vs 18.11), so the old "motion must stay
+  >=90% of base" criterion had no data basis. A hi/lo motion-subset dose-response (86 windows each,
+  decoded MAD 8.56 vs 3.86; temporal rank4 LoRA, 150 steps each) gave hi-lo MAD = +1.63, +0.71,
+  -0.82, -2.16 over 4 seeds (mean -0.16): no effect. Both LoRAs sit ~12% below base. See
+  VIDEO_GUIDE.md section 2.4 and TECH_REPORT A.190.
+
+* **iGPU single-layer speedups are load-sensitive: 2.47x is the best recorded run.** Two clean
+  re-measures gave 1.77x / 2.08x / 0.68x and 2.06x / 1.96x / 0.78x for the 2048 / 1024 / 512 wide
+  layers (the 512 case loses to CPU), with the CPU reference itself drifting up to 1.14x between
+  runs. On battery the iGPU slows ~2x (2048-wide 1.21x) while CPU slows less, so **measure on AC
+  only**. The QUICKSTART section 4.10 carries the caveat; do not compare single-layer numbers
+  across machine states.
+
+* **Not in dev16 (deferred to dev17): CPU+iGPU concurrent training, and whole-model device
+  residency.** The microbatch split closed as a negative result (1.03x, see above); whole-model
+  device residency (the iGPU running the whole step, not just one layer) has not been done.
+
 ## v0.50.2.dev15 — Termux / Android ARM64 is a supported target (2026-12-06)
 
 **Termux support is now verified on real hardware, and it covers the new 3-bit kernels.**
@@ -701,3 +794,119 @@ Features:
 ### 0.0.21
 
 - Ampere, RTX 30 series GPUs now compatible with the library.
+
+
+---
+
+## Archived: earlier dev-release summaries (dev11 / dev12 / dev13-15)
+
+> These used to be at the end of `QUICKSTART.md` / `QUICKSTART_EN.md` as sections 10-12.
+> They are release notes, so they live in the changelog now; the quickstart is for using the library.
+> Text is kept verbatim (headings demoted one level).
+
+### From QUICKSTART.md (中文原文)
+
+### 10. dev11 变更摘要（2026-11）
+
+- **NT store 快路径**：4-bit dequant 的大输出（≥16 MiB）与 RMSNorm（按 `x + res + out` 总足迹 vs
+  每 CCX L3）启用 non-temporal 写；本机 32/64 MB 输出实测 1.7–2.0×。
+- **发布可复现**：`tools/normalize_sdist.py` 归一化 + `tools/check_sdist_identity.py --sdist`
+  审计**上传字节**（2-DLL 策略；身份只认 sha256，禁止按 size/形状判定）；跨机器用归一化解压 tar 的 sha。
+- **门禁收紧**：`check_docs.py` 要求 ZH+EN 六份齐全；门禁 `--selftest` 16 例、CLI 对抗 20 例、
+  文档对抗 8 例，全部 fail closed。
+- **音频能力基准**：`scripts/bench/audio/` 5 个可复现脚本（ASR / Piper / Kokoro / 训练成本 / KWS 真训），
+  权重不入库、坏输入统一 `exit 2`。
+- **视频 E2E**：`scripts/video/` + `VIDEO_GUIDE.md`；dev11 六项性能修复（六核默认、关 grad ckpt、
+  flush denormals、训练线程回到 5），43 帧生成 257.0 s vs torch 280.9 s（1.09×；逐帧 vs torch fp32 **PSNR 73.2 dB**，
+  18 帧对照 run 为 71.95 dB）。
+- **恢复工具链**：`bitsandbytes/tools/`（`sector_mirror` / `mft_recover` / `sector_carve`，CLI + GUI +
+  字节级 selftest；决策树与用法见 §9.2）。
+- **发布工具**：`tools/check_sdist_identity.py`（`--selftest` 16 例 + 20 CLI 对抗）、
+  `tools/test_normalize_limits.py`、`tools/test_check_docs_adversarial.py`。
+- **工程整理**：脚本归入 `scripts/*`、去掉 14 个文件的 UTF-8 BOM；视频 6 项性能修复、AR 3 项修复。
+
+---
+
+### 11. dev12 变更摘要（2026-11）
+
+- **文档与 PyPI 描述同步**：README / 包描述写入视频**已验证**结论（43 帧 257.0 vs 280.9 s、逐帧
+  PSNR **73.2 dB**；18 帧对照 run 为 71.95 dB）与训练**仅环路验证**的边界。
+- **4-bit CPU 路径**：9 项可用性审计修复（未量化层给出可操作的报错、prequantized/checkpoint 往返、
+  OMP_NUM_THREADS 与 torch 线程的关系）。
+- **实验归档**：`exp/ue8m0/` 记录 MX power-of-two 块缩放的负结果（CPU 上不划算）。
+
+---
+
+### 12. dev13 / dev14 / dev15 变更摘要（2026-12）
+
+**dev13（2026-11 末）**
+
+- **Windows 构建恢复 4-bit 优化器符号**，并把 `dumpbin /exports` 断言写进构建流程：缺任何一个必需符号直接让构建失败（dev12 曾静默缺失 `coptimizer_update_4bit_blockwise_cpu`，导致 `AdamW4bit` 退化为纯 torch 路径）。`AdamW4bit` 也不再静默回退，改为抛 `RuntimeWarning`。
+- **iGPU/OpenCL**：arena 分块上限按 `CL_DEVICE_MAX_MEM_ALLOC_SIZE` 的 0.9 倍裁剪（单次分配上限低于 3.9 GB 的设备不再首次分配即失败）；SD1.5 VAE/UNet 收益边界实测（VAE 只在单帧 ≤256×256 划算；64×64 UNet 朴素整链 ~31.7 s vs CPU ~4.5 s）；**分段混合执行 0.82×**（全 CPU 1672.8 ms → 1368.4 ms），优于两端极值（全 iGPU 0.91×）。
+
+**dev14（2026-12-03）**
+
+- **`bitsandbytes.q3bit` 转正为 stable**：公开 API 冻结 + 正式回归套件；存储为 fp32 的 **10.94%**（0.4375 B/weight）；原生 vs 纯 torch 一致性 ≤ 4e-7；fused GEMM vs 反量化后 matmul ≤ 4e-7；LoRA-A / LoRA-B / 输入梯度与反量化参考**逐位一致**；30 步收敛测试；真实权重重建相对误差 0.218-0.272。2-bit 仍为 experimental。
+
+**dev15（2026-12-06）**
+
+- **Android/Termux 成为受支持目标并真机验证**：HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9**（含 3-bit dequant 与两条 fused 3-bit GEMM）；自检项由 5 项扩到 9 项，与 `build_linux.sh` 对齐，Android 上没有被裁剪或 stub 掉的内核。
+- **脚本尾部写明两个 Python 侧约束**：①Termux 无官方 aarch64 torch wheel（社区移植 2.11.0 可用）；②`build_termux.sh` 静态链接 libomp 而 PyTorch 自带 OpenMP，同进程加载触发 `Error #15` ⇒ 必须分进程；`KMP_DUPLICATE_LIB_OK=TRUE` 不得用于数值正确性测试。
+- **跨机链路 Rivet 暂不发布**（流水线阶段传输，原表述 "CPU NVLink"）：两台机器上的实验已跑通（1.67× 吞吐），按计划延后到双机长期验证后再合并；本版其余能力不依赖它。
+
+
+### From QUICKSTART_EN.md (English)
+
+### 10. What changed in dev11 (2026-11)
+
+- **NT-store fast paths**: large 4-bit dequant outputs (≥16 MiB) and RMSNorm (chosen by the
+  `x + res + out` footprint vs per-CCX L3) now use non-temporal writes — measured 1.7–2.0× at
+  32/64 MB outputs on this machine.
+- **Reproducible releases**: `tools/normalize_sdist.py` plus `tools/check_sdist_identity.py --sdist`
+  audit the **uploaded bytes** (2-DLL policy; identity is sha256-only — never size or shape);
+  cross-machine equality uses the normalized *decompressed tar* sha.
+- **Stricter gates**: `check_docs.py` requires all six ZH/EN docs; the identity gate ships 16
+  selftest cases, 20 CLI adversarial cases and 8 docs adversarial cases, all failing closed.
+- **Audio capability benches**: five reproducible scripts under `scripts/bench/audio/`
+  (ASR / Piper / Kokoro / training cost / real KWS training); weights are never committed and
+  bad input exits 2.
+- **Video E2E**: `scripts/video/` + `VIDEO_GUIDE.md`; six dev11 perf fixes (all six cores, no grad
+  checkpointing, flush denormals, training threads back to 5). 43 frames: 257.0 s vs torch 280.9 s
+  (1.09x; per-frame PSNR **73.2 dB** on the 43-frame run, 71.95 dB on the 18-frame control run).
+- **Recovery toolkit**: `bitsandbytes/tools/` (`sector_mirror` / `mft_recover` / `sector_carve`,
+  CLI + GUI + byte-for-byte selftests; decision tree in §9.2).
+- **Release tooling**: `tools/check_sdist_identity.py` (16 selftest + 20 CLI adversarial cases),
+  `tools/test_normalize_limits.py`, `tools/test_check_docs_adversarial.py`.
+- **Hygiene**: scripts regrouped under `scripts/*`, UTF-8 BOM stripped from 14 files;
+  6 video perf fixes and 3 AR fixes.
+
+---
+
+### 11. What changed in dev12 (2026-11)
+
+- **Description sync**: the README/package description now carry the **verified** video results
+  (43 frames 257.0 vs 280.9 s, per-frame PSNR **73.2 dB**; the 18-frame control run is 71.95 dB)
+  and the boundary that training is **loop-verified only**.
+- **4-bit CPU path**: nine usability-audit fixes (actionable errors for never-quantized layers,
+  prequantized/checkpoint round-trips, OMP_NUM_THREADS vs torch threads).
+- **Experiment archive**: `exp/ue8m0/` records the negative result for MX power-of-two block scales.
+
+---
+
+### 12. What changed in dev13 / dev14 / dev15 (2026-12)
+
+**dev13 (late 2026-11)**
+
+- **The 4-bit optimizer symbol is back in the Windows build**, and `dumpbin /exports` is now a build gate: a missing required symbol fails the build (dev12 had silently shipped a DLL without `coptimizer_update_4bit_blockwise_cpu`, which degraded `AdamW4bit` to the pure-torch path). `AdamW4bit` also raises `RuntimeWarning` instead of falling back silently.
+- **iGPU/OpenCL**: the arena chunk is clamped to 0.9x `CL_DEVICE_MAX_MEM_ALLOC_SIZE` (devices that cap one allocation below 3.9 GB no longer fail on the first allocation); measured SD1.5 VAE/UNet envelopes (VAE only pays off for a single <=256x256 frame; naive whole-chain 64x64 UNet is ~31.7 s vs ~4.5 s on CPU); **segmented hybrid execution 0.82x** (all-CPU 1672.8 ms -> 1368.4 ms), better than either extreme (all-iGPU 0.91x).
+
+**dev14 (2026-12-03)**
+
+- **`bitsandbytes.q3bit` promoted to stable**: frozen public API + formal regression suite; storage is **10.94%** of fp32 (0.4375 B/weight); native-vs-torch parity <= 4e-7; fused GEMM vs dequantise+matmul <= 4e-7; LoRA-A / LoRA-B / input gradients **bit-identical** to a dequantised reference; 30-step convergence test; real-weight reconstruction 0.218-0.272 relative L2. 2-bit (dequant only) stays experimental.
+
+**dev15 (2026-12-06)**
+
+- **Android/Termux is a supported target, verified on real hardware**: `bash build_termux.sh --selftest` passes first try on a HUAWEI nova 5i Pro (Kirin 810 / Android 10 / Termux / clang 21.1.8) - `.so` 1.2 MB, 24 CPU symbols, C self-test **9/9** (3-bit dequant and both fused 3-bit GEMM paths included). The self-test grew from 5 to 9 checks, matching `build_linux.sh`: nothing is trimmed or stubbed out on Android.
+- **Two Python-side constraints are now stated in the script footer**: (1) Termux has no official aarch64 torch wheel (community port 2.11.0 works); (2) `build_termux.sh` links libomp statically while PyTorch ships its own OpenMP, so loading both in one process aborts with `Error #15` - use separate processes, and never use `KMP_DUPLICATE_LIB_OK=TRUE` for correctness tests.
+- **Cross-machine Rivet is deliberately unreleased** (pipeline stage transport; previously "CPU NVLink"): the two-machine experiment works (1.67x throughput) but ships only after longer validation; nothing in this release depends on it.
+

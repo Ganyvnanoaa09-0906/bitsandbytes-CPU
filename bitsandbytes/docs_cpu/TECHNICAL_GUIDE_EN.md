@@ -524,7 +524,7 @@ depending on torch_directml.
 With a row-major mindset a cubic matrix accidentally works (transposing a cube leaves a cube), while
 **non-cubic shapes return argument-validation errors** (-1011/-1015/-1016, not a crashing kernel). The
 fix maps row-major "C = A @ B" onto one column-major Sgemm with zero copies -- only m/n and
-lda/ldb/ldc change (the mapping is written out in QUICKSTART 4.11). This explains a whole round of
+lda/ldb/ldc change (the mapping is written out in QUICKSTART 4.10). This explains a whole round of
 "CLBlast does not work on real shapes" that was really a wrong call.
 
 **fp16 pure compute**: under the AMD driver the compiler does not emit packed f16 for `mad`, but the

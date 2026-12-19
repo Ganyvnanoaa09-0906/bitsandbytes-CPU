@@ -60,8 +60,6 @@ def main():
     ap.add_argument('--n-loops', type=int, default=1)
     ap.add_argument('--loop-t-emb', action='store_true')
     ap.add_argument('--loop-damp', default='1/n')
-    ap.add_argument('--infer-device', default='cpu', choices=['cpu', 'dml', 'auto'],
-                    help='采样用哪个设备；实测核显端到端 DDIM 快 1.72x')
     # ---- 文本条件 + CFG（2026-09-23）----
     # 条件张量是【预计算好的字幕 CLIP 文本嵌入】，行号与 latents 一一对应。
     # 所以这里的用法是"用数据集中某一条的字幕作为条件"，而不是任意提示词
@@ -122,10 +120,6 @@ def main():
           % (ck.get('step'), 'ema' if (a.use_ema and ck.get('ema')) else 'model',
              S, S, Cin, len(miss), len(unexp)), flush=True)
 
-    # ---- 推理设备：采样循环放核显（实测端到端 DDIM 20 NFE 快 1.72x）----
-    from scripts.lib.infer_backend import InferBackend
-    ibe = InferBackend(model, a.infer_device, verbose=True)
-
     g = torch.Generator().manual_seed(a.seed)
     x = torch.randn(a.n, Cin, S, S, generator=g)
     # ★ 丢掉顶部病态时间步（见 --start-t 的说明）
@@ -135,7 +129,7 @@ def main():
         ts = all_ts[-1:]
     print('[diff] 去噪步数 %d（从 t=%d 起，原始 %d 步）'
           % (len(ts), int(ts[0]), len(all_ts)), flush=True)
-    dev = ibe.device
+    dev = torch.device('cpu')
     t0 = time.time()
     n_done = 0
 
@@ -170,43 +164,23 @@ def main():
                  a.cfg_scale), flush=True)
     use_cfg = COND is not None and a.cfg_scale != 1.0
 
-    # ★ DML 有一个实测的坑：它的【已提交显存堆随每次迭代净增且不回收】。
-    #   实测 LoopedDiT(n=16) 每迭代 +394 MB，到 ~7.6 GB 上限就 OOM
-    #   （15 次迭代左右），而且只报一个没头没尾的 RuntimeError。
-    #   这里接住它，给出可操作的提示，而不是抛裸栈。
-    try:
-        with torch.no_grad():
-            x = ibe.to_dev(x)
-            cd = ibe.to_dev(COND) if COND is not None else None
-            zero = torch.zeros_like(cd) if use_cfg else None
-            for t in ts:
-                tt = torch.full((a.n,), int(t), device=dev, dtype=torch.long)
-                pred = ibe.forward_dev(x, tt, cd)
-                if use_cfg:
-                    # classifier-free guidance：eps = eps_u + s*(eps_c - eps_u)
-                    pu = ibe.forward_dev(x, tt, zero)
-                    pred = pu + a.cfg_scale * (pred - pu)
-                x = sch.step(pred, t, x).prev_sample
-                n_done += 1
-            x = x.cpu()
-    except RuntimeError as e:
-        if 'video memory' in str(e) or 'allocate' in str(e):
-            raise SystemExit(
-                "\n[diff] ✗ 核显显存耗尽，在第 %d/%d 步。\n"
-                "       原因（实测）：DirectML 的已提交堆每次迭代净增且不回收，\n"
-                "       上限约 7.6 GB。LoopedDiT 在 n=16 时约 +394 MB/迭代。\n"
-                "       办法：\n"
-                "         1) 减小 --n（实测 LoopedDiT: n=8 可跑 19 步，n=16 只能 ~15 步）\n"
-                "         2) 减少 --ddim-steps 或调低 --start-t\n"
-                "         3) 改用 --infer-device cpu\n"
-                "       注意：不要用 torch_directml.disable_tiled_resources(True)，实测更糟。\n"
-                % (n_done, len(ts)))
-        raise
+    zero = torch.zeros_like(COND) if use_cfg else None
+    with torch.no_grad():
+        for t in ts:
+            tt = torch.full((a.n,), int(t), dtype=torch.long)
+            pred = model(x, tt, COND)
+            pred = pred.sample if hasattr(pred, 'sample') else pred
+            if use_cfg:
+                # classifier-free guidance：eps = eps_u + s*(eps_c - eps_u)
+                pu = model(x, tt, zero)
+                pu = pu.sample if hasattr(pu, 'sample') else pu
+                pred = pu + a.cfg_scale * (pred - pu)
+            x = sch.step(pred, t, x).prev_sample
+            n_done += 1
     dt = time.time() - t0
     extra = "" if COND is None else "  cfg=%.2f" % a.cfg_scale
     print('[diff] 采样 %d 张  %.1fs (%.2f s/张, %d 步)  设备=%s%s'
-          % (a.n, dt, dt / a.n, a.ddim_steps, ibe.desc, extra), flush=True)
-    ibe.close()   # 采样完成即释放核显副本，后面 VQ 解码是 CPU 的
+          % (a.n, dt, dt / a.n, a.ddim_steps, 'cpu', extra), flush=True)
 
     # 训练时把潜变量变换到单位尺度，采样必须做【完全一致的逆变换】才是 decoder 认的尺度。
     # 2026-09-23 起默认是逐通道标准化（旧 ckpt 只有单标量 scale，走兼容分支）。

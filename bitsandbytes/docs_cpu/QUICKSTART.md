@@ -136,19 +136,21 @@ set PYTHONIOENCODING=utf-8
 
 ```python
 from sd_quant import apply_quant_frozen
-n, saved = apply_quant_frozen(model, quant_dtype='8bit',
-                              exclude_names=('to_q','to_v','to_k','to_out'))
+n, saved = apply_quant_frozen(model, quant_dtype='8bit')
 print(f"已量化 {n} 层，节省 {saved//1048576} MB")
 ```
 
 **说明**：将不参与训练的层（冻结层）权重由 fp32 压缩至 8-bit，可降低约 75% 的显存/内存占用。
 
-> 注意：`exclude_names` 必须包含**需要训练**的层（如 `fc2`）。若全部层均被量化，优化器将因参数列表为空而报错。
+**不用填层名**：哪些层该量化由 `requires_grad` 决定——`requires_grad=False`（冻结）的 Linear/Conv2d 自动量化；`requires_grad=True`（要训的，如 LoRA 注入的层 / 解冻的 `fc2`）自动跳过、保持 fp32。
+先设好 requires_grad（例：`model.requires_grad_(False)`，再打开要训的部分），然后直接调 `apply_quant_frozen(model)`。
+
+> 如果所有 Linear/Conv2d 的 `requires_grad` 都是 `True`，就不会量化任何层（`verbose=True` 会提示先冻结基座）。`exclude_names` 只是可选的按名字额外排除，一般不用管。
 
 | 参数 | 说明 | 默认值 |
 |---|---|---|
 | `quant_dtype` | 量化精度：`8bit` / `nf4` / `fp4` | `8bit` |
-| `exclude_names` | 不参与量化、保持 fp32 的层名 | 空 |
+| `exclude_names` | （可选）按名字额外排除、不量化的层名；默认不按名字排除 | 空 |
 | `cache` | 是否缓存反量化结果（`True` 提高速度但内存翻倍） | `False` |
 
 ### 4.2 8-bit 优化器（降低优化器内存）
@@ -217,7 +219,7 @@ out.sum().backward()           # 反向：梯度流回可学习标度 scale（LS
 统一训练入口（上层项目）：
 
 ```bat
-cd 那很有乐子了~
+cd <仓库根>
 python scripts/misc/train.py --method quant_base --base_model <path> --quant_dtype nf4
 ```
 
@@ -255,88 +257,7 @@ opt = bnb.optim.AdamW8bit(filter(lambda p: p.requires_grad, model.parameters()),
 > 注意：专家容器应为**标准 MoE 结构**（如 `mlp.experts` = 各专家子模块的 ModuleList）；
 > 若用嵌套 `gate`+`experts` 的自定义 block，EFST 会把 `gate`+`experts` 当 2 个专家而非展开子专家。
 
-### 4.8 核显（DirectML）块级常驻执行器（实验性，默认关闭）
-
-> 仅适用于 Windows + `pip install torch_directml` 的环境；未检测到 DirectML 核显、
-> 或回退条件不满足时，`--igpu` 会打印原因并自动回退纯 CPU，不影响正常训练。
->
-> **另有一条跨平台核显路线（OpenCL/CLBlast）见 §4.11**：它不依赖 DirectML，用于测量与验证；
-> 两条路的收益和限制不同，**结论不要混用**（对照表见 `TECH_REPORT.md` §3.8）。
-
-```bat
-:: 启用核显块级常驻执行器（实验性，默认关闭）
-:: 注意：主训练环境（torch ≥2.6）不装 torch-directml（两者钉死的 torch 版本互斥，
-:: 同环境安装会互相破坏）；跑 --igpu 请用独立 DML venv（.venv_dml，torch 2.4.1 +
-:: torch_directml）。主环境直接跑 --igpu 会得到 venv 引导提示并自动回退纯 CPU。
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu
-
-:: 自定义每步 token 上限 与 fp32 基座内存上限（MB）
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu --igpu_max_tokens 128 --igpu_mem_mb 4096
-
-:: 调低核显启用门槛（校准比 ≥ 该值才启用）；0 = 跳过启动校准
-D:\work\那很有乐子了~\.venv_dml\Scripts\python.exe scripts/misc/train.py --igpu --igpu_min_gain 1.05
-```
-
-**作用**：训练时把**全部权重常驻核显**（冻结基座只搬一次），前向+反向全程在核显上
-执行，**每步只同步一次**——这是本机实测唯一有正收益的核显形态（GEMM 段约 +30%）。
-
-**为什么不是「逐算子调度」**：`torch_directml` 的每次 `.to("cpu")` / `item()` 都是
-一次**整队列排空（实测单次约 10~15ms）**，逐算子/逐层往返等于每步付 10+ 次排空，
-实测比纯 CPU 慢约 2 倍。因此必须「权重常驻 + 整步不落地 + 每步一次同步」；可训练
-参数（LoRA 适配器等）的梯度与更新后权重以小体积 CPU↔核显往返。
-
-**自动回退条件**（任一满足即回退纯 CPU 并打印原因）：
-
-| 条件 | 默认值 | 覆盖方式 |
-|---|---|---|
-| 每步 token 数（batch×seq） | ≤ 256 | `--igpu_max_tokens` / env `GPU_SCHED_MAX_TOKENS` |
-| fp32 基座参数内存 | 按整机内存自适应：16GB→7000MB、12GB→5250MB、8GB→3500MB | `--igpu_mem_mb` / env `GPU_SCHED_MEM_MB` |
-| 启动时 GEMM 校准核显/CPU 吞吐比 | ≥ 1.10 | `--igpu_min_gain` / env `GPU_SCHED_CALIB_MIN`（`=0` 跳过校准） |
-| 模型含非 fp32 参数（量化基座） | 不支持 | — |
-| 与 `--flash`（disk_balancer）同用 | 不兼容 | —（本次忽略 `--igpu`） |
-
-**重要说明（实测结论，R5-4500U 同机）**：大 GEMM 流水线（50 个 2048²，末尾同步
-一次）DML 294.5 GFLOPS vs CPU 226.7 GFLOPS = **1.30×**；真实 Qwen 结构全链
-（8 层 1024 宽，权重常驻）**seq=128：1.35×**；但 **seq=512：0.70×**——DML 的
-`F.sdpa` 在长序列上比 CPU 慢 3~7 倍（S=1024 实测 158ms vs 22.9ms），且专用
-`multi_head_attention` 内核需要较新的 GPU 驱动（本机 27.20.11032 不支持）。
-**结论：只建议「batch×seq ≤ 256 token」的短序列训练开启（这正是自动回退的门槛口径）；长序列、小模型（H<1024）、量化基座
-请保持纯 CPU。**
-
-**兼容性与换机自查**：本执行器基于通用 DirectML（D3D12）接口，已在 AMD Radeon(TM)
-Graphics（R5-4500U）实测；Intel UHD 630（i5-10400 等）走同一接口——自 R8 轮引入校准门槛后，执行器
-为**换机自适应，无需人工预判**：内存上限按整机内存等比缩放，启动时 `calibrate_gpu()`
-实测本机核显/CPU GEMM 吞吐比（两轮取较好、长预热促核显爬频——单轮实测有 ±0.1 抖动），
-低于门槛（默认 1.10，`--igpu_min_gain 0` 跳过）自动回退并打印实测值，即「弱核显机器
-开 --igpu 无害，只是自动不生效」。换机后运行 `py -3.11 gpu_scheduler.py`，末行直接
-打印校准值与判定。若提示「Basic Render Driver / 软件适配器」，说明未安装或未启用
-厂商图形驱动，执行器会自动拒绝启用。
-
-**异步/并发压榨已证死路（R9 轮实验）**：CPU/核显真并发技术上是可行的（后台排空线程，
-混合负载 1.32×），但用于训练实测 0.83× vs 常驻——本机核显快于 CPU，分批给 CPU
-只会坐上关键路径。不要尝试「半 CPU 半核显」的数据并行或算子切分方案。
-
-**生图（SD）训练不要开核显**：同机实测 SD UNet 主力算子在 DML 上全面落后
-（conv 主力形状 0.50~0.90×、S=1024 自注意力 0.14×、投影 GEMM 0.38~0.65×），
-且 torch-directml 钉死 torch 2.4.1 与 diffusers 0.40 导入不兼容（修复：
-`scripts/misc/torch241_compat.py`，train_sd_lora.py 已在 import diffusers 前引入），真实 UNet
-的 DML 反向还会触发插件崩溃。SD 训练保持纯 CPU（fp32）。
-
-**Python 接口**（脚本内自行驱动，`scripts/misc/train.py` 已内置同款流程）：
-
-```python
-from gpu_scheduler import IgpuExecutor
-
-ex = IgpuExecutor(model)                 # 不满足条件时 prepare() 返回原因
-print(ex.prepare(tokens=batch_size * seq_len))  # "OK" = 已启用，模型常驻核显
-# 之后每步：model(input_ids=..., labels=...) -> loss.backward()
-#          -> ex.grad_to_cpu() -> CPU 优化器 step -> ex.weights_from_cpu()
-```
-
-低阶接口 `big_gemm / big_linear / big_conv2d / patch_igpu` 仍保留（单算子实验用途），
-但**逐算子调度在训练中为负收益，官方不推荐**。
-
-### 4.9 融合 elementwise 内核（RMSNorm / SwiGLU / 残差+LayerScale）
+### 4.8 融合 elementwise 内核（RMSNorm / SwiGLU / 残差+LayerScale）
 
 **它解决什么**：实测训练步里 **elementwise 占 20.8%**（GEMM 已到基准的 92%，没空间了）。
 `RMSNorm` 在 eager 下是 6 个 aten 算子（`pow → mean → add → rsqrt → mul → mul`），
@@ -403,7 +324,7 @@ py -3.11 scripts/bench/bench_r5_threads.py       :: 线程数（本机 5 线程�
 [`TECHNICAL_GUIDE.md`](TECHNICAL_GUIDE.md) §3.5.2；整步占比与对照数字见
 [`TECH_REPORT.md`](TECH_REPORT.md) §3.5.1。
 
-### 4.10 `fused_dequant_linear_8bit`：支持任意前导维 + K 校验
+### 4.9 `fused_dequant_linear_8bit`：支持任意前导维 + K 校验
 
 8-bit 融合反量化线性层前向（`functional.fused_dequant_linear_8bit`）**行为有变化**：
 
@@ -421,10 +342,9 @@ out = F.fused_dequant_linear_8bit(A5d, wq, absmax, blocksize=64)
 
 ---
 
-### 4.11 核显加速（OpenCL / CLBlast，实验性）
+### 4.10 核显加速（OpenCL / CLBlast，实验性）
 
-§4.8 的核显路径是 Windows 专用的 DirectML 执行器。另有一条**跨平台**路径：OpenCL + CLBlast，
-用于回答"这块核显到底能算多快、算得对不对"。
+**跨平台**核显路径：OpenCL + CLBlast，用于回答"这块核显到底能算多快、算得对不对"。
 
 **调用约定（踩过的坑）**：CLBlast 的 C API 是**列主序**的。用行主序思维传非立方矩阵会返回
 `-1011/-1015/-1016`（参数校验失败，而不是内核崩溃）。正确做法是"列主序调用 + 转置映射"，
@@ -469,6 +389,17 @@ worksize 98304）实测 **1290 GFLOPS = GT 1030 理论值 1127 的 1.14×**；�
 **什么时候用核显（由 M 决定，不是"谁快"）**：M=1 给 CPU；**M≥64 给核显（约 2×）**。
 **异步并发不要做**：CPU 与核显同时跑会互相拖慢（共享 8 MB L3 被 CPU 工作集挤掉）。历史一轮实测保留率 iGPU **54%** / CPU **53%**（报告 §7.109.5：551→298 GFLOPS、62.6→33.3 units/s），按分项投影并发 **1.1~1.3×**，不如顺序执行 **1.51×**。**但保留率不能当常数引用**：2026-12-06 重跑 `igpu_overlap_probe.py` 得到 iGPU 94% / CPU 80%、投影并发 1.73× > 顺序 1.11× —— 同机核显独跑吞吐只有历史值的一半（252 vs 551 GFLOPS），保留率对核显频率状态极敏感。**结论仍是不建议并发（收益不确定、实现复杂），引用数字时必须带上核显状态。**
 
+**⚠️ 口径（dev16 补）：上面的 2.47× 是「单层常驻训练步」，不是整模型训练加速。**
+
+- 2.47×/2.33× 的成立条件：单层、单形状、权重+输入常驻设备、loss/梯度/Adam 全在设备、host 每步只见 4 字节 loss（一个 2048×2048 的假想层）；512×512 已经 0.96×。
+- 真实 Transformer 一个 block 的前向（空载预热，A.137.2）：83.0 vs 110.5 ms = **1.33×**；其中 attn_score（1024×1024×64）核显 0.47×、attn_proj 0.94×——窄形状核显反输。
+- 同模型端到端（Qwen2.5-0.5B LoRA，168 个 nn.Linear 走核显的 hybrid 后端，A.99）：R5 2.308 vs CPU 1.641 s/步 = **0.71×**；i5 1.935 vs 0.783 = **0.40×**（核显更慢）。
+- CPU+iGPU 微批数据并行分片（dev16）：CPU-only 75.9 → CPU6T+iGPU 74.0 ms/步 = **1.03×**（< 1.15 门槛，不拆）；每步 12.6 MB 搬运（4.2 MB 权重上行 + 8.4 MB 输出下行，dW 留 CPU）→ 有效 iGPU/CPU 比 0.57，不是纯 GEMM 的 2.4×。
+- 为什么：一层激活 hand-off 4.12 ms 下 + 3.67 ms 上（16.8 MB，pageable ~4.3 GB/s）；32 层 = 119 ms/步 > 单层常驻整步 96.8 ms；整步里 GEMM 只占 63.6%（30M 模型 2.819 s 剖面）⇒ 就算 GEMM 2.47× 且零搬运，整步 Amdahl 天花板 **1.61×**（GEMM 只有 1.33× 时 **1.19×**）。
+- ⇒ 核显只在「大形状、整层全设备常驻」或「与 CPU 各跑独立任务（并发总吞吐 +50%；i5 聚合 1.40×）」时划算；**hybrid 把 Linear 丢给核显这条路，端到端是输的**。
+- ⚠️ 这个单层数本身也会漂：2026-12-19 重启后两次 AC 重跑同一脚本（卓越性能）——① load 11%→25%（CPU 参照 GEMM 漂 1.14×）：2048 宽 201.55 vs 114.01 ms = **1.77×**、1024 宽 62.58 vs 30.09 = **2.08×**、512 宽 9.29 vs 13.76 = **0.68×（CPU 反快 1.48×）**；② 真空载 load 12%→9%（漂 0.98×）：**2.06× / 1.96× / 0.78×**（512 宽 CPU 反快 1.29×）。单层加速随机器状态浮动很大，以当场跑为准；上表 2.47/2.33/0.96 是 dev16 记录的那一次。
+- ⚡ **必须插电测**：2026-12-19 22:34 拔电（Discharging=True、仍卓越性能）同脚本：2048 宽 227.73 vs 188.91 ms = **1.21×**（设备 92.8→188.9 ms，慢 2.0×）；1024 宽 92.09 vs 52.95 = **1.74×**；512 宽 11.46 vs 11.25 = **1.02×**；电池轮 CPU 参照 GEMM 从 90.2 漂到 144.5 ms（1.60×，AC 轮只 0.97–0.98×）。插回 AC 后立刻恢复：**1.95× / 1.79× / 0.72×**（183.21 vs 93.81、49.32 vs 27.52、5.08 vs 7.08 ms）。拔电=功耗墙下调，核显掉得比 CPU 更狠——电池态/混合负载读的数不能当结论。
+
 **复跑脚本**（仓库根目录，需要 `pyopencl` + CLBlast 动态库）：
 
 ```bat
@@ -478,11 +409,10 @@ py -3.11 scripts/igpu/igpu_fp16_tune.py              :: fp16 纯运算调参（n
 ```
 
 ⚠️ **状态：实验性，尚未接入训练/推理主路径**，也没有随 wheel 发布 Python API；把它当
-"测量与验证工具"用。它与 §4.8 的 DirectML 执行器是两条不同的路（DirectML 仅 Windows，
-OpenCL 跨平台），结论不能混用。
+"测量与验证工具"用。
 
 
-### 4.12 4-bit 优化器（AdamW4bit：状态再减半）
+### 4.11 4-bit 优化器（AdamW4bit 家族：状态再减半）
 
 8-bit 优化器的两阶矩状态已压到约 2.3 B/参数；`AdamW4bit` 再把状态压到 **约 1.03 B/参数**
 （fp32 AdamW 是 8.0）。用法与 8-bit 优化器同形：
@@ -518,7 +448,38 @@ fp32 absmax；16 个对称电平（码 0 = −1，码 15 = +1）。**精确 0 �
 - DLL 里没有 `coptimizer_update_4bit_blockwise_cpu` 时**导入即报错**，不会静默退回 8-bit
 - 发布状态：`0.50.2.dev3` 起的构建提供
 
-### 4.13 2-bit / 3-bit 量化（quant2bit / quantnbit）
+
+**其它家族（同一内核，`blockwise4bit.py`）**：除 AdamW4bit 外，`optimizer_id` 还支持 one-state 与 AdEMAMix 家族，已包成与 8-bit 版同构造语义的类：
+
+| 类（默认参数） | 状态 | 状态内存（n 个 fp32 参数） |
+|---|---|---|
+| `Lion4bit(params, lr=1e-4, betas=(0.9, 0.99), weight_decay=0)` | 1 个 EMA | ≈0.52 B/参（ceil(n/2) + 4·blocks 字节） |
+| `SGD4bit(params, lr=1e-3, momentum=0.9, weight_decay=0)` | 1 个动量（必须有 momentum>0） | 同上 |
+| `RMSprop4bit(params, lr=1e-2, alpha=0.99, eps=1e-8, weight_decay=0)` | 1 个均方 | 同上 |
+| `Adagrad4bit(params, lr=1e-2, eps=1e-10, weight_decay=0)` | 1 个累积平方 | 同上 |
+| `AdEMAMix4bit(params, lr=1e-3, betas=(0.9, 0.999, 0.9999), alpha=5.0, eps=1e-8, weight_decay=1e-2)` | 两阶矩 + 慢 EMA（三状态） | ≈1.54 B/参 |
+
+```python
+from bitsandbytes.optim import Lion4bit, SGD4bit, RMSprop4bit, Adagrad4bit, AdEMAMix4bit
+opt = Lion4bit(model.parameters(), lr=1e-4, weight_decay=0.01)
+```
+
+- one-state 家族只存一个 4-bit 状态：**≈0.52 B/参数**（约 fp32 AdamW 8 B 的 1/16）；AdEMAMix4bit 两个状态 + 第三个 EMA ≈1.54 B/参
+- 只支持 fp32 参数、blocksize 固定 256；native 符号缺失时回退到等价 torch 实现，**与 native 逐位一致**
+- 验证：`scripts/test/test_optim4bit_families.py`（5 家族 native↔torch max|dp|=0、state 字节数、loss 下降 + AdamW4bit 回归）
+
+
+**Muon4bit（`muon4bit.py`，纯 torch）**：Muon 的更新是 2-D 权重的 Newton-Schulz 正交化，不是逐元素 family，所以不走 C 内核；能压的是它唯一的 state——动量 buf（fp32 4 B/参 → 4-bit 块状 ≈0.52 B/参，**7.76×**）。语义与 `scripts/lib/train_ar_v2.py` 的 fp32 Muon 一致（相同的 NS 五阶系数、Nesterov、解耦 wd；`is_muon=True` 跳过 LR 计划）。用法：
+
+```python
+from bitsandbytes.optim import Muon4bit
+opt = Muon4bit(muon_params, lr=0.02, momentum=0.95, ns_iters=5, weight_decay=0.0)  # 2-D 权重；1-D 参数自动跳过 NS
+```
+
+- 真代价：Newton-Schulz 是白化映射，会放大动量量化误差——20 步后与 fp32 Muon 的参数相对漂移 11.7%，loss 同轨（200 步 1.3901 vs 1.3527，差 2.8%）
+- 测试：`scripts/test/test_muon4bit.py`（state 33792 vs 262144 bytes、20 步漂移、二次损失下降、1-D 冒烟）；`train_ar_v2.py --optimizer muon4bit` 可跑整模型
+
+### 4.12 2-bit / 3-bit 量化（quant2bit / quantnbit）
 
 **2-bit（`quant2bit.py`）**：块级（block=64）最近电平量化，**每字节打包 4 个索引**。
 存储 **2.5 bit/权重**（2 + 32/64），对比 4-bit 路径的 4.5 bit 和 fp32 的 32 bit。
@@ -560,7 +521,7 @@ w3 = dequantize_n(packed3, absmax3, meta3)
 ⚠️ **状态：脚本级组件（仓库根目录），尚未进 wheel**；它是"格式与测量"的参考实现，
 不是训练主路径的一部分。
 
-### 4.14 AVX-512 构建（实验性）
+### 4.13 AVX-512 构建（实验性）
 
 CPU 后端在 AVX2 之外还有一套手写 AVX-512 内核（4-bit 反量化的 16-lane 路径、bf16 GEMV 的
 tinygemm 路径）。两条构建路线：
@@ -615,6 +576,27 @@ bitsandbytes-cpu doctor
   AVX-512 library       libbitsandbytes_cpu_avx512.dll (present|absent)
   this process will load  libbitsandbytes_cpu_avx512.dll|libbitsandbytes_cpu.dll
 ```
+
+### 4.14 视频生成：AnimateDiff 5D（推理已验证 / 训练实验性）
+
+完整测量、形状约定与避坑在仓库根目录的 **`VIDEO_GUIDE.md`**。两条最小入口：
+
+```powershell
+# 训练 smoke：2 帧 / 32² / 3 步（实测 51 s，3.78 s/step，峰值 RSS 5.85 GB）
+python scripts/train/train_diffusion.py --video_selftest --method animatediff_lora ^
+  --video_model "D:\work\textmodel\sd15_base\unet,D:\work\textmodel\animatediff-motion-adapter-v1-5-2" ^
+  --video_frames 2 --video_size 32 --steps 3 --batch 1 --rank 4
+
+# 端到端管线：128²、2 块 × 8 帧 = 16 帧、DPM 6 步、CFG 7.5 → 时序指标 → FSRCNN → gif+mp4
+python scripts/lib/video_e2e.py smoke --profile infer --root runs\smokeA4
+```
+
+- **推理（已验证）**：LCM-LoRA 4 步比 DPM-Solver-20/cfg7.5 快 3.7–4.4×（但视频上 LCM 会抹掉运动，不要用）；
+  ONNX RT fp32 + 异步 VAE 1.09×；256² 是质量档（~24.5 s/帧），128² 是速度档；超分解耦可到 1024p。
+- **训练（实验性，loop verified only）**：AnimateDiff 5D LoRA 端到端可训（~11.2 s/step、5.9 GB），
+  `--lora_scope temporal|spatial|all`；**还没有 learned-motion 的实证**（7 个 demo 全
+  `has_global_motion=False`）；目前最可用的配方是 spatial LoRA rank4、151 步。
+- 必踩三条：`--method` 必填；`encoder_hidden_states` 要按帧展开成 `(B·F,77,D)`；attention slicing 要关。
 
 ## 5. 硬盘均衡负载（disk_balancer，SSD 保护）
 
@@ -789,6 +771,8 @@ balancer.start()
 
 - 技术文档：`docs_cpu/TECHNICAL_GUIDE.md`（各内核的改动细节）
 - 技术报告：`docs_cpu/TECH_REPORT.md`（完整实验数据与结论）
+- 变更历史：`../CHANGELOG.md`（每版改了什么；旧版 dev11–15 的摘要也归档在那里）
+- 视频生成：`VIDEO_GUIDE.md`（AnimateDiff 5D 推理 / 训练实测与配方）
 
 ---
 
@@ -1031,53 +1015,3 @@ winfr D: E:\recovered /extensive /n *
 
 > **最后提醒**：任何数据恢复操作都存在不确定性。若数据价值较高，**请优先采用
 > 专业数据恢复服务，而非自行反复尝试**。
-
----
-
-## 10. dev11 变更摘要（2026-11）
-
-- **NT store 快路径**：4-bit dequant 的大输出（≥16 MiB）与 RMSNorm（按 `x + res + out` 总足迹 vs
-  每 CCX L3）启用 non-temporal 写；本机 32/64 MB 输出实测 1.7–2.0×。
-- **发布可复现**：`tools/normalize_sdist.py` 归一化 + `tools/check_sdist_identity.py --sdist`
-  审计**上传字节**（2-DLL 策略；身份只认 sha256，禁止按 size/形状判定）；跨机器用归一化解压 tar 的 sha。
-- **门禁收紧**：`check_docs.py` 要求 ZH+EN 六份齐全；门禁 `--selftest` 16 例、CLI 对抗 20 例、
-  文档对抗 8 例，全部 fail closed。
-- **音频能力基准**：`scripts/bench/audio/` 5 个可复现脚本（ASR / Piper / Kokoro / 训练成本 / KWS 真训），
-  权重不入库、坏输入统一 `exit 2`。
-- **视频 E2E**：`scripts/video/` + `VIDEO_GUIDE.md`；dev11 六项性能修复（六核默认、关 grad ckpt、
-  flush denormals、训练线程回到 5），43 帧生成 257.0 s vs torch 280.9 s（1.09×；逐帧 vs torch fp32 **PSNR 73.2 dB**，
-  18 帧对照 run 为 71.95 dB）。
-- **恢复工具链**：`bitsandbytes/tools/`（`sector_mirror` / `mft_recover` / `sector_carve`，CLI + GUI +
-  字节级 selftest；决策树与用法见 §9.2）。
-- **发布工具**：`tools/check_sdist_identity.py`（`--selftest` 16 例 + 20 CLI 对抗）、
-  `tools/test_normalize_limits.py`、`tools/test_check_docs_adversarial.py`。
-- **工程整理**：脚本归入 `scripts/*`、去掉 14 个文件的 UTF-8 BOM；视频 6 项性能修复、AR 3 项修复。
-
----
-
-## 11. dev12 变更摘要（2026-11）
-
-- **文档与 PyPI 描述同步**：README / 包描述写入视频**已验证**结论（43 帧 257.0 vs 280.9 s、逐帧
-  PSNR **73.2 dB**；18 帧对照 run 为 71.95 dB）与训练**仅环路验证**的边界。
-- **4-bit CPU 路径**：9 项可用性审计修复（未量化层给出可操作的报错、prequantized/checkpoint 往返、
-  OMP_NUM_THREADS 与 torch 线程的关系）。
-- **实验归档**：`exp/ue8m0/` 记录 MX power-of-two 块缩放的负结果（CPU 上不划算）。
-
----
-
-## 12. dev13 / dev14 / dev15 变更摘要（2026-12）
-
-**dev13（2026-11 末）**
-
-- **Windows 构建恢复 4-bit 优化器符号**，并把 `dumpbin /exports` 断言写进构建流程：缺任何一个必需符号直接让构建失败（dev12 曾静默缺失 `coptimizer_update_4bit_blockwise_cpu`，导致 `AdamW4bit` 退化为纯 torch 路径）。`AdamW4bit` 也不再静默回退，改为抛 `RuntimeWarning`。
-- **iGPU/OpenCL**：arena 分块上限按 `CL_DEVICE_MAX_MEM_ALLOC_SIZE` 的 0.9 倍裁剪（单次分配上限低于 3.9 GB 的设备不再首次分配即失败）；SD1.5 VAE/UNet 收益边界实测（VAE 只在单帧 ≤256×256 划算；64×64 UNet 朴素整链 ~31.7 s vs CPU ~4.5 s）；**分段混合执行 0.82×**（全 CPU 1672.8 ms → 1368.4 ms），优于两端极值（全 iGPU 0.91×）。
-
-**dev14（2026-12-03）**
-
-- **`bitsandbytes.q3bit` 转正为 stable**：公开 API 冻结 + 正式回归套件；存储为 fp32 的 **10.94%**（0.4375 B/weight）；原生 vs 纯 torch 一致性 ≤ 4e-7；fused GEMM vs 反量化后 matmul ≤ 4e-7；LoRA-A / LoRA-B / 输入梯度与反量化参考**逐位一致**；30 步收敛测试；真实权重重建相对误差 0.218-0.272。2-bit 仍为 experimental。
-
-**dev15（2026-12-06）**
-
-- **Android/Termux 成为受支持目标并真机验证**：HUAWEI nova 5i Pro（Kirin 810 / Android 10 / Termux / clang 21.1.8）上 `bash build_termux.sh --selftest` 一次通过 —— `.so` 1.2 MB、24 个 CPU 符号、C 层自检 **9/9**（含 3-bit dequant 与两条 fused 3-bit GEMM）；自检项由 5 项扩到 9 项，与 `build_linux.sh` 对齐，Android 上没有被裁剪或 stub 掉的内核。
-- **脚本尾部写明两个 Python 侧约束**：①Termux 无官方 aarch64 torch wheel（社区移植 2.11.0 可用）；②`build_termux.sh` 静态链接 libomp 而 PyTorch 自带 OpenMP，同进程加载触发 `Error #15` ⇒ 必须分进程；`KMP_DUPLICATE_LIB_OK=TRUE` 不得用于数值正确性测试。
-- **跨机链路 Rivet 暂不发布**（流水线阶段传输，原表述 "CPU NVLink"）：两台机器上的实验已跑通（1.67× 吞吐），按计划延后到双机长期验证后再合并；本版其余能力不依赖它。

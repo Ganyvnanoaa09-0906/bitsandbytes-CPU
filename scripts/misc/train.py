@@ -24,7 +24,6 @@ rest / rloo 需要额外的奖励函数参数（默认规则奖励）：
   - disk_balancer 硬盘均衡负载（--flash 系列参数）
   - torch_cpu_kit 线程 / 内存策略
   - 8bit 优化器（bitsandbytes CPU）
-  - gpu_scheduler 核显(DirectML)块级常驻执行器（--igpu，实验性，默认关闭）
 
 已知结论（技术报告 §3.7 / §7）：quant_base 已从旧 QAT（fp32 master 驻留、
 不减内存）升级为真量化存储 + LSQ 可学习标度：基座权重真正存成 8bit/NF4/FP4
@@ -109,7 +108,7 @@ def parse_args():
     p.add_argument("--alpha", type=int, default=16)
     p.add_argument("--lora_dropout", type=float, default=0.05)
     p.add_argument("--num_virtual_tokens", type=int, default=20)
-    p.add_argument("--quant_dtype", default="nf4", choices=["nf4", "fp4", "8bit"])
+    p.add_argument("--quant_dtype", default="nf4", choices=["nf4", "fp4", "8bit", "q3", "q2"])
     p.add_argument("--cache_dequant", action="store_true", default=True)
     p.add_argument("--blocksize", type=int, default=None)
     # RL（rest / rloo）参数
@@ -135,18 +134,6 @@ def parse_args():
     p.add_argument("--flash_speed", action="store_true", help="速度优先")
     p.add_argument("--flash_keep", action="store_true", help="保留缓存")
     p.add_argument("--flash_threshold", type=float, default=0.8)
-    # 核显(DirectML)块级常驻调度（实验性，默认关闭；详见 docs_cpu/TECH_REPORT.md §3.7）
-    p.add_argument("--igpu", action="store_true",
-                   help="启用核显(DirectML)块级常驻执行器（实验性；仅 batch*seq 短、"
-                        "fp32 基座较小的场景有正收益，其余自动回退纯 CPU）")
-    p.add_argument("--igpu_max_tokens", type=int, default=None,
-                   help="核显执行器每步允许的最大 token 数（默认 256，或 GPU_SCHED_MAX_TOKENS）")
-    p.add_argument("--igpu_mem_mb", type=int, default=None,
-                   help="核显执行器允许的最大 fp32 基座内存 MB（默认按整机内存自适应："
-                        "16GB→7000/12GB→5250，或 GPU_SCHED_MEM_MB）")
-    p.add_argument("--igpu_min_gain", type=float, default=None,
-                   help="核显启用门槛：启动时 GEMM 校准核显/CPU 吞吐比低于该值自动回退"
-                        "纯 CPU（默认 1.10，或 GPU_SCHED_CALIB_MIN；0 跳过校准）")
     return p.parse_args()
 
 
@@ -273,30 +260,6 @@ def main():
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    # 3.5) 可选：核显(DirectML)块级常驻执行器（实验性，默认关闭）
-    executor = None
-    if args.igpu:
-        if args.flash is not None:
-            print("[igpu] 与 --flash 不兼容（内存策略不同），本次忽略 --igpu，走纯 CPU + flash")
-        elif args.method in ("rest", "rloo"):
-            print("[igpu] RL 分支暂不支持核显执行器，本次走纯 CPU")
-        else:
-            try:
-                from scripts.lib.gpu_scheduler import IgpuExecutor
-                executor = IgpuExecutor(
-                    model, max_tokens=args.igpu_max_tokens, max_mem_mb=args.igpu_mem_mb,
-                    calib_min=(args.igpu_min_gain if args.igpu_min_gain else None),
-                    calibrate=(False if args.igpu_min_gain == 0 else None))
-                rs = executor.prepare(tokens=args.batch_size * args.max_length)
-                if executor.ok:
-                    print(f"[igpu] 已启用块级核显执行器：{executor.description()}")
-                else:
-                    print(f"[igpu] 未启用（{rs}），回退纯 CPU")
-                    executor = None
-            except Exception as e:
-                print(f"[igpu] 核显执行器初始化失败，回退纯 CPU: {e}")
-                executor = None
-
     # 3.6) RL 分支（rest / rloo）
     if args.method in ("rest", "rloo"):
         _run_rl(args, model, tokenizer)
@@ -314,8 +277,8 @@ def main():
     )
     print(info.summary())
 
-    # 5) 优化器（核显执行器模式下使用 CPU 镜像训练，兼容 bnb 8bit 优化器）
-    opt = _make_optimizer(executor.cpu_mirror if executor is not None else model, args.lr)
+    # 5) 优化器
+    opt = _make_optimizer(model, args.lr)
 
     # 6) disk_balancer
     balancer = _build_balancer(args)
@@ -336,20 +299,12 @@ def main():
                     balancer.update_step()
                 ids = torch.randint(0, tokenizer.vocab_size,
                                     (args.batch_size, args.max_length))
-                if executor is not None:
-                    ids = ids.to(executor.dev)
                 out = model(input_ids=ids, labels=ids)
                 loss = out.loss / args.grad_accum
                 loss.backward()
                 if (step + 1) % args.grad_accum == 0:
-                    if executor is not None:
-                        executor.grad_to_cpu()      # 核显梯度 -> CPU 镜像
-                        opt.step()
-                        opt.zero_grad(set_to_none=True)
-                        executor.weights_from_cpu() # 更新后的权重 -> 核显
-                    else:
-                        opt.step()
-                        opt.zero_grad(set_to_none=True)
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
                 step += 1
                 if step % 10 == 0:
                     gc.collect()
