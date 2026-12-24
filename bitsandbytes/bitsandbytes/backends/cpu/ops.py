@@ -508,6 +508,14 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
         """
         if A.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             raise TypeError(f"gemv_fp16w: unsupported activation dtype {A.dtype}")
+        if W.dtype != torch.float16:
+            raise TypeError(f"gemv_fp16w: W must be float16, got {W.dtype}")
+        if W.dim() != 2:
+            raise ValueError(f"gemv_fp16w: W must be 2-D (N, K), got shape {tuple(W.shape)}")
+        if A.shape[-1] != W.shape[-1]:
+            raise ValueError(
+                f"gemv_fp16w: A.shape[-1] ({A.shape[-1]}) must equal W.shape[-1] ({W.shape[-1]})"
+            )
         A_c = A.reshape(-1, A.shape[-1]).contiguous()
         W_c = W.contiguous()
         M, K = A_c.shape
