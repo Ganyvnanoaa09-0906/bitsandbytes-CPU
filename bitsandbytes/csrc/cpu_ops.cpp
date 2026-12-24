@@ -5007,11 +5007,21 @@ void dequantize_2bit_cpu(const unsigned char* packed, const float* absmax, float
 // ---------------------------------------------------------------------------
 static inline void bnb_q3bit_dot(const float* a, const float* b, int K, float* out) {
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
-    __m256 acc = _mm256_setzero_ps();
+    // 4 independent accumulators over k: a single acc was FMA-latency bound
+    // (4 cycles per 8 elements = 2048 cycles for K=4096).
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
     int k = 0;
-    for (; k + 8 <= K; k += 8) {
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc);
+    for (; k + 32 <= K; k += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8), _mm256_loadu_ps(b + k + 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 16), _mm256_loadu_ps(b + k + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 24), _mm256_loadu_ps(b + k + 24), a3);
     }
+    for (; k + 8 <= K; k += 8) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), a0);
+    }
+    const __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
     __m128 lo = _mm256_castps256_ps128(acc);
     __m128 hi = _mm256_extractf128_ps(acc, 1);
     lo = _mm_add_ps(lo, hi);
@@ -5110,7 +5120,73 @@ static void bnb_q3bit_gemm_t_worker(const BnbQ3GemmTCtx* ctx, float* part) {
         for (int m = 0; m < ctx->M; ++m) {
             float* dxrow = part + (size_t)m * ctx->K;
             const float* dyrow = ctx->dY + (size_t)m * ctx->N + n0;
-            for (int t = 0; t < nt; ++t) {
+            int t = 0;
+#if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
+            // Register-block over 8 t rows: the old loop did load+fma+store of
+            // dxrow for every (t, k) pair. Now dxrow is touched once per 8 rows
+            // (2 vectors x 8 k-values in registers), cutting its traffic 8x.
+            if (ctx->M >= 4) {   // M=1/2: the old per-t loop was faster (measured)
+            for (; t + 8 <= nt; t += 8) {
+                const float* dyt = dyrow + t;
+                // Hoist the 8 broadcasts + row pointers out of the k loops
+                // (re-broadcasting inside every k chunk cost more than it saved at small M).
+                const __m256 v0 = _mm256_set1_ps(dyt[0]), v1 = _mm256_set1_ps(dyt[1]);
+                const __m256 v2 = _mm256_set1_ps(dyt[2]), v3 = _mm256_set1_ps(dyt[3]);
+                const __m256 v4 = _mm256_set1_ps(dyt[4]), v5 = _mm256_set1_ps(dyt[5]);
+                const __m256 v6 = _mm256_set1_ps(dyt[6]), v7 = _mm256_set1_ps(dyt[7]);
+                const float* b0 = buf.data() + (size_t)(t + 0) * ctx->K;
+                const float* b1 = buf.data() + (size_t)(t + 1) * ctx->K;
+                const float* b2 = buf.data() + (size_t)(t + 2) * ctx->K;
+                const float* b3 = buf.data() + (size_t)(t + 3) * ctx->K;
+                const float* b4 = buf.data() + (size_t)(t + 4) * ctx->K;
+                const float* b5 = buf.data() + (size_t)(t + 5) * ctx->K;
+                const float* b6 = buf.data() + (size_t)(t + 6) * ctx->K;
+                const float* b7 = buf.data() + (size_t)(t + 7) * ctx->K;
+                int k = 0;
+                for (; k + 16 <= ctx->K; k += 16) {
+                    __m256 a0 = _mm256_loadu_ps(dxrow + k);
+                    __m256 a1 = _mm256_loadu_ps(dxrow + k + 8);
+                    a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(b0 + k), a0);
+                    a1 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(b0 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(b1 + k), a0);
+                    a1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(b1 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(b2 + k), a0);
+                    a1 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(b2 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(b3 + k), a0);
+                    a1 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(b3 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v4, _mm256_loadu_ps(b4 + k), a0);
+                    a1 = _mm256_fmadd_ps(v4, _mm256_loadu_ps(b4 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v5, _mm256_loadu_ps(b5 + k), a0);
+                    a1 = _mm256_fmadd_ps(v5, _mm256_loadu_ps(b5 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v6, _mm256_loadu_ps(b6 + k), a0);
+                    a1 = _mm256_fmadd_ps(v6, _mm256_loadu_ps(b6 + k + 8), a1);
+                    a0 = _mm256_fmadd_ps(v7, _mm256_loadu_ps(b7 + k), a0);
+                    a1 = _mm256_fmadd_ps(v7, _mm256_loadu_ps(b7 + k + 8), a1);
+                    _mm256_storeu_ps(dxrow + k, a0);
+                    _mm256_storeu_ps(dxrow + k + 8, a1);
+                }
+                for (; k + 8 <= ctx->K; k += 8) {
+                    __m256 a0 = _mm256_loadu_ps(dxrow + k);
+                    a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(b0 + k), a0);
+                    a0 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(b1 + k), a0);
+                    a0 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(b2 + k), a0);
+                    a0 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(b3 + k), a0);
+                    a0 = _mm256_fmadd_ps(v4, _mm256_loadu_ps(b4 + k), a0);
+                    a0 = _mm256_fmadd_ps(v5, _mm256_loadu_ps(b5 + k), a0);
+                    a0 = _mm256_fmadd_ps(v6, _mm256_loadu_ps(b6 + k), a0);
+                    a0 = _mm256_fmadd_ps(v7, _mm256_loadu_ps(b7 + k), a0);
+                    _mm256_storeu_ps(dxrow + k, a0);
+                }
+                for (; k < ctx->K; ++k) {
+                    float acc = dxrow[k];
+                    acc += dyt[0] * b0[k]; acc += dyt[1] * b1[k]; acc += dyt[2] * b2[k]; acc += dyt[3] * b3[k];
+                    acc += dyt[4] * b4[k]; acc += dyt[5] * b5[k]; acc += dyt[6] * b6[k]; acc += dyt[7] * b7[k];
+                    dxrow[k] = acc;
+                }
+            }
+            }   // ctx->M >= 4
+#endif
+            for (; t < nt; ++t) {
                 const float s = dyrow[t];
                 const float* brow = buf.data() + (size_t)t * ctx->K;
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
