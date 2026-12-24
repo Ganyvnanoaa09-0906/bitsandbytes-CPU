@@ -2263,9 +2263,12 @@ static void avx2_gemv_4bit_inference_v3_f32(
     const __m256i pl3 = _mm256_broadcastsi128_si256(p3);
     const __m256i mask4 = _mm256_set1_epi8(0x0F);
 
-    float* ap = (float*)std::malloc((size_t)K * sizeof(float));
-    if (!ap)
-        return;
+    // Reusable per-thread scratch instead of malloc/free on every M==1 call
+    // (a decode step calls this once per layer).
+    static thread_local std::vector<float> ap_buf;
+    if ((long long)ap_buf.size() < K)
+        ap_buf.resize((size_t)K);
+    float* ap = ap_buf.data();
     for (long long k = 0; k < K; k += 64) {
         for (int m = 0; m < 64; ++m)
             ap[k + m] = A[k + g_perm64[m]];
@@ -2329,7 +2332,6 @@ static void avx2_gemv_4bit_inference_v3_f32(
         // crashes natively with no Python traceback.
         out[n] = avx2_hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     }
-    std::free(ap);
 }
 
 #if defined(__GNUC__)
