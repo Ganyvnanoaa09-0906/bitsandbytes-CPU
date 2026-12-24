@@ -4049,7 +4049,7 @@ void optimizer_update_4bit_blockwise_cpu(
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
 #if defined(__GNUC__)
 #pragma GCC push_options
-#pragma GCC target("avx2,fma,f16c")
+#pragma GCC target("avx2,fma,f16c,no-avx512f")
 #endif
 static inline __m256 avx2_u8_to_f32_8(const unsigned char* p) {
     const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));   // 8 x u8
