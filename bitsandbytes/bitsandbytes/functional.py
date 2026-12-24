@@ -1297,6 +1297,21 @@ def check_matmul(A, B, out, transposed_A, transposed_B, expected_type=torch.int8
     return sout
 
 
+
+
+def gemv_fp16w(A: Tensor, W: Tensor) -> Tensor:
+    """Linear inference with a float16 weight: ``out = A @ W.T`` (CPU).
+
+    ``W`` is a row-major ``(N, K)`` float16 matrix; ``A`` may be float32,
+    bfloat16 or float16. Accumulation happens in fp32 inside the kernel, so the
+    result has ``A.dtype`` and shape ``(*A.shape[:-1], N)``.
+
+    fp16 is the storage format itself (no absmax/blocksize). Compared with an
+    fp32 weight this halves the weight traffic on AVX2-only CPUs.
+    """
+    return torch.ops.bitsandbytes.gemv_fp16w(A, W)
+
+
 def gemv_4bit(
     A: Tensor,
     B: Tensor,

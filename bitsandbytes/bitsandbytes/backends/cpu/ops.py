@@ -498,6 +498,33 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
         )
         return out.reshape(*A.shape[:-1], N)
 
+    @register_kernel("bitsandbytes::gemv_fp16w", "cpu")
+    def _gemv_fp16w_cpu(A: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+        """out = A @ W.T with W stored as float16 (no fp32 weight materialised).
+
+        fp16 is the storage format, so there is no absmax/blocksize parameter.
+        Accumulation is fp32 inside the kernel; reading fp16 weights halves the
+        weight traffic vs an fp32 matmul on AVX2-only CPUs.
+        """
+        if A.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            raise TypeError(f"gemv_fp16w: unsupported activation dtype {A.dtype}")
+        A_c = A.reshape(-1, A.shape[-1]).contiguous()
+        W_c = W.contiguous()
+        M, K = A_c.shape
+        N = W_c.shape[0]
+        out = torch.empty((M, N), dtype=A.dtype, device=A_c.device)
+        fn = {
+            torch.float32: lib.cgemv_fp16w_inference_cpu_fp32,
+            torch.bfloat16: lib.cgemv_fp16w_inference_cpu_bf16,
+            torch.float16: lib.cgemv_fp16w_inference_cpu_fp16,
+        }[A_c.dtype]
+        fn(
+            get_ptr(A_c), get_ptr(W_c), get_ptr(out),
+            ct.c_longlong(M), ct.c_longlong(N), ct.c_longlong(K),
+            ct.c_longlong(A_c.stride(0)), ct.c_longlong(W_c.stride(0)), ct.c_longlong(out.stride(0)),
+        )
+        return out.reshape(*A.shape[:-1], N)
+
 
 # ==================== CPU Optimizer Kernels ====================
 

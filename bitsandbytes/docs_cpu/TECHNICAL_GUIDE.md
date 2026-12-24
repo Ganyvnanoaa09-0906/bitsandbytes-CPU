@@ -223,7 +223,7 @@ void gemv_fp16w_inference_cpu_fp32(const void* A, const void* W, void* out,
 | `cfused_add_scale_cpu` / `_inplace_cpu` | `x + scale·y`（inplace 版再省一趟） |
 | `cfused_add_scale_rmsnorm_cpu` | `RMSNorm(x + scale·y)` 一步出 |
 | `cfused_swiglu_strided_fwd_cpu` / `_bwd_cpu` | 同上，但行/列跨步可不同 ⇒ 直接吃 chunk 视图，零拷贝 |
-| `gemv_fp16w_inference_cpu_{fp32,bf16,fp16}` | fp16 权重 GEMV/GEMM（**已导出，未接 Python**，见下） |
+| `gemv_fp16w_inference_cpu_{fp32,bf16,fp16}` | fp16 权重 GEMV/GEMM（**已接**：`functional.gemv_fp16w`，见下） |
 
 #### 参数约定（容易踩的两个）
 
@@ -279,27 +279,17 @@ use_nt = bnb_is_aligned_for_nt(out)                        /* 32 字节对齐 */
 ⚠️ **反面教材**：优化器的 `p` 写入**不能**用 NT —— 那里是读-改-写，
 cache line 已经被读过，普通 store 只是标脏，NT 反而强制刷出 ⇒ **倒退 21%**。
 
-#### `gemv_fp16w_inference_cpu_*`：已导出，**尚未接 Python**
+#### `gemv_fp16w_inference_cpu_*`：已接 Python —— `functional.gemv_fp16w(A, W)`
+
+**状态（2026-12-25）**：已接线。`bitsandbytes.functional.gemv_fp16w(A, W)` 调
+`torch.ops.bitsandbytes.gemv_fp16w`，CPU kernel 调 `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`。
+W 是行主序 (N, K) float16；A 可为 float32/bfloat16/float16，输出 dtype 同 A。尚无 nn.Module 封装。
 
 三个变体按输出精度分（`_fp32` / `_bf16` / `_fp16`）。
 
 **用途**：权重存 fp16、算子在 fp32 里累加 —— 权重流量减半，而 fp32 的 FMA 吞吐不变。
 这是「4-bit 推理在 AVX2-only CPU 上净亏」那个结论的**替代解**：4-bit 需要解包指令
 （AVX2 上没有 VNNI，解包反而成为瓶颈），fp16 不需要。
-
-**当前状态必须说清**：
-```
-· C 侧：已实现、已导出（pythonInterface.cpp L886-904）、已编进 DLL
-· Python 侧：没有调用点（全仓 grep `gemv_fp16w` 只命中 C 侧）
-⇒ 目前只能从 C/C++ 或 ctypes 直接调用；还没有 LinearFP16W 之类的 nn.Module 封装。
-   若要在 Python 里用，最小做法是照 fused_cpu.py 的样子写个 ctypes 绑定。
-```
-★ 记录这一条的目的：**不要让读者以为它已经能用** —— 已导出 ≠ 已接线。
-
-**dev15 状态**：仍未接入 Python。接线需要三步：①在 `bitsandbytes/_ops.py` 用
-`torch.library.define` 定义 `gemv_fp16w` 算子；②注册 CPU kernel，经 ctypes 调
-`cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`；③在 `functional.py` 加公开 API + 单测。
-C 侧（含三条导出）已经完备，纯属缺一层 Python 包装。
 
 #### 复跑这些数字
 

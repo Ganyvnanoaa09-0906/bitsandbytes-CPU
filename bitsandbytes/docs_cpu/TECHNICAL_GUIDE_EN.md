@@ -240,7 +240,7 @@ void gemv_fp16w_inference_cpu_fp32(const void* A, const void* W, void* out,
 | `cfused_add_scale_cpu` / `_inplace_cpu` | `x + scale*y` (in-place version saves another pass) |
 | `cfused_add_scale_rmsnorm_cpu` | `RMSNorm(x + scale*y)` in one pass |
 | `cfused_swiglu_strided_fwd_cpu` / `_bwd_cpu` | same, but row/col strides may differ => consumes chunk views, zero copies |
-| `gemv_fp16w_inference_cpu_{fp32,bf16,fp16}` | fp16-weight GEMV/GEMM (**exported, not wired to Python** — see below) |
+| `gemv_fp16w_inference_cpu_{fp32,bf16,fp16}` | fp16-weight GEMV/GEMM (**wired**: `functional.gemv_fp16w`, see below) |
 
 #### Argument contract (two easy traps)
 
@@ -304,9 +304,13 @@ threshold derived from the RUNTIME L3 size (L3 varies between 8/12/32+ MB)
 That is a read-modify-write; the cache line was already read, so a normal store only marks
 it dirty, while NT forces an eviction => **21% regression**.
 
-#### `gemv_fp16w_inference_cpu_*`: exported, **not yet wired to Python**
+#### `gemv_fp16w_inference_cpu_*`: wired to Python as `functional.gemv_fp16w(A, W)`
 
-**dev15 status**: still not wired to Python. Wiring it is three steps: ① define a `gemv_fp16w` op in `bitsandbytes/_ops.py` via `torch.library.define`; ② register a CPU kernel that calls `cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}` through ctypes; ③ add the public API in `functional.py` plus a unit test. The C side (all three exports) is complete — only the Python wrapper is missing.
+**Status (2026-12-25)**: wired. `bitsandbytes.functional.gemv_fp16w(A, W)` calls
+`torch.ops.bitsandbytes.gemv_fp16w`; the CPU kernel calls
+`cgemv_fp16w_inference_cpu_{fp32,bf16,fp16}`. W is a row-major (N, K) float16 tensor,
+A may be float32/bfloat16/float16 (the result keeps A.dtype). No nn.Module wrapper
+(LinearFP16W) exists yet.
 
 Three variants, one per output precision (`_fp32` / `_bf16` / `_fp16`).
 
@@ -314,16 +318,6 @@ Three variants, one per output precision (`_fp32` / `_bf16` / `_fp16`).
 FMA throughput is unchanged. This is the **alternative** to the conclusion that "4-bit
 inference is a net loss on AVX2-only CPUs": 4-bit needs unpack instructions, and with no
 VNNI on AVX2 the unpack itself becomes the bottleneck. fp16 does not.
-
-**Current status, stated plainly**:
-```
-C side      : implemented, exported (pythonInterface.cpp L886-904), compiled into the DLL.
-Python side : NO call site (a repo-wide grep for `gemv_fp16w` hits only the C side)
-=> today it is callable only from C/C++ or via ctypes; there is no `LinearFP16W`
-   nn.Module wrapper yet. The minimal path to Python is a ctypes binding modelled on
-   fused_cpu.py.
-```
-This note exists so nobody assumes it already works: **exported is not the same as wired up**.
 
 #### Reproducing these numbers
 

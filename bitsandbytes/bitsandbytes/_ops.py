@@ -524,3 +524,23 @@ def _(
             qmap2.dtype == absmax2.dtype == torch.float32,
             lambda: f"Expected qmap2 and absmax2 to be float32, got qmap2.dtype={qmap2.dtype}, absmax2.dtype={absmax2.dtype}",
         )
+
+
+# fp16-weight linear inference: out = A @ W.T with W kept as float16 (the kernel
+# reads fp16 and accumulates in fp32). CPU only; cgemv_fp16w_inference_cpu_*.
+torch.library.define(
+    "bitsandbytes::gemv_fp16w",
+    "(Tensor A, Tensor W) -> Tensor",
+)
+
+
+@register_fake("bitsandbytes::gemv_fp16w")
+def _(A: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+    torch._check(W.dim() == 2, lambda: "W must be 2-D (N, K) float16")
+    torch._check(W.dtype == torch.float16, lambda: "W must be float16")
+    torch._check(A.shape[-1] == W.shape[-1], lambda: "A.shape[-1] must equal W.shape[-1]")
+    torch._check(
+        A.dtype in (torch.float16, torch.bfloat16, torch.float32),
+        lambda: "A must be float16, bfloat16, or float32",
+    )
+    return torch.empty((*A.shape[:-1], W.shape[0]), device=A.device, dtype=A.dtype)
