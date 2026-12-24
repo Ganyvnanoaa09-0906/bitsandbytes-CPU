@@ -85,6 +85,7 @@ fi
 #   加上它之后 sqrt 变成 sqrtss 指令，这个要求就消失了。
 #   实测：门槛从 GLIBC_2.43 降到 GLIBC_2.32。
 $COMPILER -O2 -std=c++17 -fno-math-errno -fopenmp $ARCH_FLAGS \
+  -falign-loops=32 -falign-functions=32 \
   -fPIC -shared -DNOMINMAX -DNDEBUG \
   -DBUILD_CUDA=0 -DBUILD_HIP=0 -DBUILD_XPU=0 \
   -I csrc \
@@ -121,6 +122,7 @@ if [ "$BUILD_AVX512" = "1" ]; then
       AVX512_FLAGS="$AVX512_FLAGS -mavx512bf16"
     fi
     "$COMPILER" -O2 -std=c++17 -fno-math-errno -fopenmp $AVX512_FLAGS \
+      -falign-loops=32 -falign-functions=32 \
       -fPIC -shared -DNOMINMAX -DNDEBUG \
       -DBUILD_CUDA=0 -DBUILD_HIP=0 -DBUILD_XPU=0 \
       -I csrc \
