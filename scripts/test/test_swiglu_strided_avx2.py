@@ -15,6 +15,12 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 DLL = os.path.join(ROOT, "bitsandbytes", "bitsandbytes", "libbitsandbytes_cpu.dll")
+if os.environ.get("BNB_TEST_LIB"):
+    DLL = os.environ["BNB_TEST_LIB"]
+elif not os.path.exists(DLL):
+    _so = os.path.join(ROOT, "bitsandbytes", "bitsandbytes", "libbitsandbytes_cpu.so")
+    if os.path.exists(_so):
+        DLL = _so
 
 CASES = {
     "contig": (1, 1, 1, 1, 1),

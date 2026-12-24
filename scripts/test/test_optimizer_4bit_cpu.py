@@ -33,6 +33,9 @@ DLL_CANDIDATES = [
                  r'Programs\Python\Python311\Lib\site-packages\bitsandbytes',
                  'libbitsandbytes_cpu.dll'),
 ]
+if os.environ.get('BNB_TEST_LIB'):
+    DLL_CANDIDATES.insert(0, os.environ['BNB_TEST_LIB'])
+DLL_CANDIDATES.append(os.path.join(_ROOT, 'bitsandbytes', 'bitsandbytes', 'libbitsandbytes_cpu.so'))
 dll = None
 for c in DLL_CANDIDATES:
     if os.path.exists(c):
