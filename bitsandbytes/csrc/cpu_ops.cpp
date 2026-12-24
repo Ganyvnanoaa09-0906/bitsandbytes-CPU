@@ -521,7 +521,6 @@ static void avx2_dequant_4bit(
     const __m128i mask4 = _mm_set1_epi8(0x0F);
 
     const long long input_dim_1 = n >> 1;        // packed bytes per row
-    const long long absmax_dim_1 = n / blocksize; // scales per row
 
     // ---- NT store 分档：2026-10-29 重测【按尺寸启用】----
     // out 是【纯写】（从头到尾不读），普通 store 会触发 RFO：写 32 MB 实际产生
@@ -570,11 +569,14 @@ static void avx2_dequant_4bit(
     BNB_OMP_PARALLEL_FOR
     for (long long row = 0; row < m; ++row) {
         const unsigned char* arow = A + row * input_dim_1;
-        const float* srow = absmax + row * absmax_dim_1;
         T* orow = out + row * n;
+        // Flat block index (the scalar twin walks m*n as one stream). With
+        // blocksize % 8 == 0 and n % 8 == 0 a group of 8 never straddles a block,
+        // so this also works when the last block is partial.
+        const long long row_off = row * n;
         long long k = 0;
         for (; k + 4 <= input_dim_1; k += 4) {
-            const float scale = srow[(k * 2) / blocksize];
+            const float scale = absmax[(row_off + k * 2) / blocksize];
             int w32;
             std::memcpy(&w32, arow + k, 4);
             __m128i raw = _mm_cvtsi32_si128(w32);
@@ -598,7 +600,7 @@ static void avx2_dequant_4bit(
         }
         if (use_nt) _mm_sfence();  // 每行一次：保证本行的 NT 写在进入下一行前完成
         for (; k < input_dim_1; ++k) {
-            const float scale = srow[(k * 2) / blocksize];
+            const float scale = absmax[(row_off + k * 2) / blocksize];
             const unsigned char byte = arow[k];
             float v0 = lut[byte >> 4] * scale;
             float v1 = lut[byte & 0x0F] * scale;
@@ -837,12 +839,12 @@ static void avx2_quantize_4bit(
     const T* A, float* absmax, unsigned char* out, long long blocksize, long long m, long long n
 ) {
     const long long total = m * n;
-    const long long num_blocks = total / blocksize;
+    const long long num_blocks = (total + blocksize - 1) / blocksize;
     const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
     BNB_OMP_PARALLEL_FOR
     for (long long b = 0; b < num_blocks; ++b) {
         const long long start = b * blocksize;
-        const long long end = start + blocksize;
+        const long long end = std::min(start + blocksize, total);
         __m256 vmax = _mm256_setzero_ps();
         long long i = start;
         for (; i + 8 <= end; i += 8) {
@@ -865,7 +867,7 @@ static void avx2_quantize_4bit(
         absmax[b] = am;
         if (am == 0.0f) {
             // CUDA: 0 * (1/0) = NaN, all NaN comparisons false -> code 0
-            std::memset(out + start / 2, 0, blocksize / 2);
+            std::memset(out + start / 2, 0, (end - start + 1) / 2);
             continue;
         }
         const __m256 inv = _mm256_set1_ps(1.0f / am);
@@ -894,10 +896,28 @@ static void avx2_quantize_4bit(
             ); // low 8 bytes = 4 valid bytes from each half
             _mm_storel_epi64((__m128i*)(oblk + o), pk); // exactly 8 packed bytes
         }
-        if (i < end) { // exactly 8 elements remain (blocksize % 8 == 0)
+        if (i + 8 <= end) { // exactly 8 elements remain
             __m256 x = _mm256_mul_ps(avx2_load8((const T*)(A + i)), inv);
             __m128i pk = avx2_pack_nibbles(avx2_quant_tree_8<DATA_TYPE>(x));
             std::memcpy(oblk + o, &pk, 4); // low 4 bytes only, no overrun
+            i += 8;
+        }
+        // Partial last block (total % blocksize != 0): scalar tail, same arithmetic.
+        // blocksize % 8 == 0 still holds, so every block starts on an even index.
+        for (; i < end; ++i) {
+            float val;
+            if constexpr (std::is_same<T, float>::value)
+                val = A[i];
+            else if constexpr (std::is_same<T, bf16_t>::value)
+                val = bf16_to_float(A[i].v);
+            else
+                val = fp16_to_float(A[i].v);
+            const float x = val * (1.0f / am);
+            const unsigned char c = (DATA_TYPE == FP4) ? scalar_quant_fp4(x) : scalar_quant_nf4(x);
+            if ((i & 1) == 0)
+                out[i >> 1] = (unsigned char)(c << 4);
+            else
+                out[i >> 1] = (unsigned char)((out[i >> 1] & 0xF0) | c);
         }
     }
 }
@@ -1419,7 +1439,7 @@ void dequantizeBlockwise4bitCpu(
     // CUDA kDequantizeBlockwise takes the scale per element (absmax[elem/blocksize]),
     // so the vector loop broadcasting one scale over 8 elements is only valid when
     // an 8-element group cannot straddle a block boundary: blocksize % 8 == 0.
-    if (has_avx2_cpu() && n % blocksize == 0 && (n & 7) == 0 && (blocksize & 7) == 0) {
+    if (has_avx2_cpu() && (n & 7) == 0 && (blocksize & 7) == 0) {
         avx2_dequant_4bit<T, DATA_TYPE>(A, absmax, out, blocksize, m, n);
         return;
     }
@@ -2095,7 +2115,7 @@ void quantize_4bit_cpu_impl(
         return;
 
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
-    if (has_avx2_cpu() && total % blocksize == 0 && blocksize % 8 == 0) {
+    if (has_avx2_cpu() && blocksize % 8 == 0) {
         if (data_type == FP4)
             avx2_quantize_4bit<T, FP4>(A, absmax, out, blocksize, m, n);
         else
@@ -4048,7 +4068,7 @@ static inline void avx2_gemm8_block_n(
 ) {
     const float inv255 = 2.0f / 255.0f;
     const unsigned char* wrow = B + n * ldb;
-    const float* srow = absmax + n * (K / blocksize);
+    const float* srow = absmax + n * ((K + blocksize - 1) / blocksize);
     for (long long m0 = m_begin; m0 < m_end; m0 += 4) {
         const long long mcnt = std::min(4LL, m_end - m0);
         __m256 acc[4];
@@ -4146,7 +4166,7 @@ void gemm_8bit_inference_cpu_fp32(
     if (M <= 0 || N <= 0 || K <= 0 || blocksize <= 0)
         return;
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
-    if (has_avx2_cpu() && K % blocksize == 0 && (blocksize & 7) == 0) {
+    if (has_avx2_cpu() && (blocksize & 7) == 0) {
         avx2_gemm8_inference_f32(A, B, absmax, out, M, N, K, lda, ldb, ldc, blocksize);
         return;
     }
@@ -4622,10 +4642,21 @@ long long fused_swiglu_strided_fwd_cpu(
         float* o = out + i * os0;
         long long j = 0;
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
-        if (use_avx && g_cont && u_cont && o_cont) {
+        if (use_avx) {
             for (; j + 8 <= D; j += 8) {
-                const __m256 gv = _mm256_loadu_ps(g + j);
-                const __m256 uv = _mm256_loadu_ps(u + j);
+                __m256 gv, uv;
+                if (g_cont && u_cont) {
+                    gv = _mm256_loadu_ps(g + j);
+                    uv = _mm256_loadu_ps(u + j);
+                } else {   // arbitrary column stride: scalar gather, then same vector math
+                    alignas(32) float ga[8], ua[8];
+                    for (int k = 0; k < 8; ++k) {
+                        ga[k] = g[(j + k) * gs1];
+                        ua[k] = u[(j + k) * us1];
+                    }
+                    gv = _mm256_load_ps(ga);
+                    uv = _mm256_load_ps(ua);
+                }
                 // sigmoid(g) = 1/(1+exp(-g))，逐 lane 标量 exp（内存受限，exp 不是瓶颈）
                 alignas(32) float gv_a[8];
                 _mm256_store_ps(gv_a, gv);
@@ -4674,12 +4705,24 @@ long long fused_swiglu_strided_bwd_cpu(
         float* du = dup + i * du0;
         long long j = 0;
 #if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
-        if (has_avx2_cpu() && all_cont) {
-            const __m256 one = _mm256_set1_ps(1.0f);
+        if (has_avx2_cpu()) {
             for (; j + 8 <= D; j += 8) {
-                const __m256 gv = _mm256_loadu_ps(g + j);
-                const __m256 uv = _mm256_loadu_ps(u + j);
-                const __m256 dv = _mm256_loadu_ps(d + j);
+                __m256 gv, uv, dv;
+                if (all_cont) {
+                    gv = _mm256_loadu_ps(g + j);
+                    uv = _mm256_loadu_ps(u + j);
+                    dv = _mm256_loadu_ps(d + j);
+                } else {   // arbitrary column stride: scalar gather, then same vector math
+                    alignas(32) float ga[8], ua[8], da[8];
+                    for (int k = 0; k < 8; ++k) {
+                        ga[k] = g[(j + k) * gs1];
+                        ua[k] = u[(j + k) * us1];
+                        da[k] = d[(j + k) * ds1];
+                    }
+                    gv = _mm256_load_ps(ga);
+                    uv = _mm256_load_ps(ua);
+                    dv = _mm256_load_ps(da);
+                }
                 alignas(32) float ga[8];
                 _mm256_store_ps(ga, gv);
                 alignas(32) float silu_a[8];
@@ -4692,10 +4735,20 @@ long long fused_swiglu_strided_bwd_cpu(
                 }
                 const __m256 silu = _mm256_load_ps(silu_a);
                 const __m256 dsilu = _mm256_load_ps(dsilu_a);
-                // dgate = d * u * dsilu
-                _mm256_storeu_ps(dg + j, _mm256_mul_ps(_mm256_mul_ps(dv, uv), dsilu));
-                // dup = d * silu
-                _mm256_storeu_ps(du + j, _mm256_mul_ps(dv, silu));
+                const __m256 dgv = _mm256_mul_ps(_mm256_mul_ps(dv, uv), dsilu);   // dgate = d * u * dsilu
+                const __m256 duv = _mm256_mul_ps(dv, silu);                        // dup   = d * silu
+                if (all_cont) {
+                    if (dgate) _mm256_storeu_ps(dg + j, dgv);
+                    if (dup) _mm256_storeu_ps(du + j, duv);
+                } else {
+                    alignas(32) float dga[8], dua[8];
+                    _mm256_store_ps(dga, dgv);
+                    _mm256_store_ps(dua, duv);
+                    if (dgate)
+                        for (int k = 0; k < 8; ++k) dg[(j + k) * dg1] = dga[k];
+                    if (dup)
+                        for (int k = 0; k < 8; ++k) du[(j + k) * du1] = dua[k];
+                }
             }
         }
 #endif

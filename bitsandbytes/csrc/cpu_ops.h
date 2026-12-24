@@ -142,7 +142,7 @@ void quantize_cpu_fp16(float* code, fp16_t* A, float* absmax, unsigned char* out
 
 // 4-bit blockwise quantization (FP4=1 / NF4=2), CPU port of kQuantizeBlockwiseSmall.
 // Packs two 4-bit codes per byte (high nibble = even element).
-// Requires n % blocksize == 0 for correct absmax layout.
+// absmax has ceil(n/blocksize) fp32 entries (a partial last block is supported).
 void quantize_4bit_cpu(
     float* A, float* absmax, unsigned char* out, long long blocksize, long long m, long long n, int data_type
 );
