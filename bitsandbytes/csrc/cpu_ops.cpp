@@ -834,6 +834,44 @@ static inline __m128i avx2_pack_nibbles(__m256i code) {
 // ---- 4-bit blockwise quantization (kQuantizeBlockwiseSmall port) ----
 // Requires n % blocksize == 0 and n % 8 == 0 (checked by caller).
 // Output packing: out[(row*n + i)/2], high nibble = element with even index.
+// scalar reference of dQuantizeNF4 (kernels.cu), used by the non-AVX2 fallback
+inline unsigned char scalar_quant_nf4(float x) {
+    if (x > 0.03979014977812767f)
+        if (x > 0.3893125355243683f)
+            if (x > 0.6427869200706482f)
+                return x > 0.8614784181118011f ? 0b1111 : 0b1110;
+            else
+                return x > 0.5016634166240692f ? 0b1101 : 0b1100;
+        else if (x > 0.2035212516784668f)
+            return x > 0.2920137718319893f ? 0b1011 : 0b1010;
+        else
+            return x > 0.1202552504837513f ? 0b1001 : 0b1000;
+    else if (x > -0.33967943489551544f)
+        if (x > -0.13791173323988914f)
+            return x > -0.045525018125772476f ? 0b0111 : 0b0110;
+        else
+            return x > -0.23460740596055984f ? 0b0101 : 0b0100;
+    else if (x > -0.6106329262256622f)
+        return x > -0.4599952697753906f ? 0b0011 : 0b0010;
+    else
+        return x > -0.8480964004993439f ? 0b0001 : 0b0000;
+}
+
+// scalar reference of dQuantizeFP4 (kernels.cu)
+inline unsigned char scalar_quant_fp4(float x) {
+    int sign = x < 0 ? 0b1000 : 0b0000;
+    x = std::fabs(x);
+    if (x > 0.29166667f)
+        if (x > 0.583333f)
+            return x > 0.8333333f ? 0b0011 + sign : 0b0010 + sign;
+        else
+            return x > 0.4166667f ? 0b101 + sign : 0b100 + sign;
+    else if (x > 0.0859375f)
+        return x > 0.20833333f ? 0b0111 + sign : 0b0110 + sign;
+    else
+        return x > 0.00260417f ? 0b0001 + sign : 0b0000 + sign;
+}
+
 template <typename T, int DATA_TYPE>
 static void avx2_quantize_4bit(
     const T* A, float* absmax, unsigned char* out, long long blocksize, long long m, long long n
@@ -2061,44 +2099,6 @@ template void gemv_4bit_inference<bf16_t, NF4>(
 // ============================================================================
 
 namespace {
-
-// scalar reference of dQuantizeNF4 (kernels.cu), used by the non-AVX2 fallback
-inline unsigned char scalar_quant_nf4(float x) {
-    if (x > 0.03979014977812767f)
-        if (x > 0.3893125355243683f)
-            if (x > 0.6427869200706482f)
-                return x > 0.8614784181118011f ? 0b1111 : 0b1110;
-            else
-                return x > 0.5016634166240692f ? 0b1101 : 0b1100;
-        else if (x > 0.2035212516784668f)
-            return x > 0.2920137718319893f ? 0b1011 : 0b1010;
-        else
-            return x > 0.1202552504837513f ? 0b1001 : 0b1000;
-    else if (x > -0.33967943489551544f)
-        if (x > -0.13791173323988914f)
-            return x > -0.045525018125772476f ? 0b0111 : 0b0110;
-        else
-            return x > -0.23460740596055984f ? 0b0101 : 0b0100;
-    else if (x > -0.6106329262256622f)
-        return x > -0.4599952697753906f ? 0b0011 : 0b0010;
-    else
-        return x > -0.8480964004993439f ? 0b0001 : 0b0000;
-}
-
-// scalar reference of dQuantizeFP4 (kernels.cu)
-inline unsigned char scalar_quant_fp4(float x) {
-    int sign = x < 0 ? 0b1000 : 0b0000;
-    x = std::fabs(x);
-    if (x > 0.29166667f)
-        if (x > 0.583333f)
-            return x > 0.8333333f ? 0b0011 + sign : 0b0010 + sign;
-        else
-            return x > 0.4166667f ? 0b101 + sign : 0b100 + sign;
-    else if (x > 0.0859375f)
-        return x > 0.20833333f ? 0b0111 + sign : 0b0110 + sign;
-    else
-        return x > 0.00260417f ? 0b0001 + sign : 0b0000 + sign;
-}
 
 inline unsigned char scalar_quant_4bit(float x, int data_type) {
     return data_type == 1 ? scalar_quant_fp4(x) : scalar_quant_nf4(x);
