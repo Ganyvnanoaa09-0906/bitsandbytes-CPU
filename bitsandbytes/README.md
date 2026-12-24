@@ -177,10 +177,11 @@ opt.step()
 print(opt.state_bytes())                    # ~1.031 bytes per parameter
 ```
 
-The 4-bit optimizer kernel has an AVX2 path for the 2-state families (AdamW4bit /
-AdEMAMix); 1-state families and non-AVX2 CPUs use the scalar fallback. On AVX2 it beats
-the scalar kernel by an order of magnitude (1M params: 0.73 ms vs 9.58 ms, medians) —
-use it to save state memory without giving up speed.
+The 4-bit optimizer kernel has an AVX2 path for all families: 2-state (AdamW4bit /
+AdEMAMix) and 1-state (momentum / lion / rmsprop / adagrad). Non-AVX2 CPUs use the
+scalar fallback. On AVX2 it beats the scalar kernel by an order of magnitude (1M params:
+0.73 ms vs 9.58 ms for AdamW4bit; momentum 0.19 ms vs 4.74 ms) — use it to save state
+memory without giving up speed.
 On wheels without the kernel symbol (Windows) it falls back to torch with the same
 numbers.
 

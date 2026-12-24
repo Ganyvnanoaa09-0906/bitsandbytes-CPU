@@ -312,7 +312,7 @@ SECTIONS = [
         ("the 4-bit step is fast again on AVX2",
          "AVX2 path 0.73 ms vs 9.58 ms for the scalar kernel at 1M params on the R5-4500U "
          "with 6 threads (8-bit AVX2 3.3 ms, fp32 torch 8.2 ms)", [
-             "# AVX2 path (2-state families) is enabled again; 1-state families and",
+             "# AVX2 path covers all families (2-state adam/ademamix + 1-state);",
              "#   non-AVX2 CPUs run the scalar fallback",
              "# the optimizer is a few percent of a real training step at 30M params,",
              "#   so the wall-clock cost is small while the state saving is 7.8x",

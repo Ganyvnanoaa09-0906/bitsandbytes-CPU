@@ -3524,9 +3524,9 @@ static void optimizer_4bit_blockwise_scalar(
 // 不照抄 8-bit 的 AVX2 版（309 行）：那个复杂度来自 256 级非线性码表的 LUT +
 // gather + 慢路径回退。我们的量化是 16 级线性，可以直接向量化，不需要 LUT。
 //
-// 范围限定：只处理【2 状态】家族（adam / ademamix）。1 状态家族（momentum /
-// lion / rmsprop / adagrad）继续走标量循环 —— AdamW4bit 用的是 adam，这就够了，
-// 而新代码因此小得多、好审得多。
+// 范围：2 状态家族（adam / ademamix）用本函数；1 状态家族（momentum /
+// lion / rmsprop / adagrad）用下面那个 avx2_one 版本。两条 AVX2 路径都必须
+// 产出与标量路径【完全相同】的码字（回归：test_optimizer_4bit*_cpu/1state.py）。
 //
 // 正确性要求：AVX2 路径必须产出与标量路径【完全相同】的码字，
 // 于是 test_optimizer_4bit_cpu.py 的"逐码一致"判据自动成为它的回归测试。
@@ -3757,6 +3757,175 @@ static void optimizer_4bit_blockwise_avx2(
     }
 }
 
+
+// ---------------------------------------------------------------------
+// 4-bit blockwise AVX2 kernel -- 1-state families
+//   momentum / lion / rmsprop / adagrad  (state2 == nullptr)
+// Same nibble layout / 16-level code table as the 2-state kernel above.
+// ---------------------------------------------------------------------
+template <typename T>
+static void optimizer_4bit_blockwise_avx2_one(
+    const OptParams& P, const void* g, void* p, unsigned char* state1,
+    const float* qmap1, float* absmax1, long long n
+) {
+    const int oid = P.optimizer_id;
+    const bool is_mom = oid == bnb_cpu_opt_momentum;
+    const bool is_lion = oid == bnb_cpu_opt_lion;
+    const bool is_rms = oid == bnb_cpu_opt_rmsprop;
+    const bool is_adagrad = oid == bnb_cpu_opt_adagrad;
+    const bool use_wd = P.weight_decay > 0.0f && !is_lion;
+    const bool skip = P.skip_zeros;
+    const long long blocks = (n + kOptBlockSize - 1) / kOptBlockSize;
+
+    const __m256 vlev = _mm256_set1_ps(kOpt4InvLevels);
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 two15 = _mm256_set1_ps(2.0f / 15.0f);
+    const __m256 vb1 = _mm256_set1_ps(P.beta1);
+    const __m256 vb2 = _mm256_set1_ps(P.beta2);
+    const __m256 om1 = _mm256_set1_ps(1.0f - P.beta1);
+    const __m256 om2 = _mm256_set1_ps(1.0f - P.beta2);
+    const __m256 vlr = _mm256_set1_ps(P.lr);
+    const __m256 veps = _mm256_set1_ps(P.eps);
+    const __m256 vgn = _mm256_set1_ps(P.gnorm_scale);
+    const __m256 vwd = _mm256_set1_ps(P.weight_decay);
+    const __m256 vdecay = _mm256_set1_ps(1.0f - P.lr * P.weight_decay);
+    const __m256 vneg = _mm256_set1_ps(-1.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256i v15 = _mm256_set1_epi32(15);
+    const __m256i vzi = _mm256_setzero_si256();
+    const __m256 mask4 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const unsigned char zc1 = 8;
+
+    BNB_OMP_PARALLEL_FOR
+    for (long long b = 0; b < blocks; ++b) {
+        float s1buf[kOptBlockSize];
+        const long long begin = b * kOptBlockSize;
+        const long long end = std::min(n, begin + kOptBlockSize);
+        const int cnt = (int)(end - begin);
+        const float am1 = absmax1[b];
+        const __m256 vam1 = _mm256_set1_ps(am1);
+
+        float n1 = 0.0f;
+        __m256 acc1 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j + 8 <= cnt; j += 8) {
+            const long long i = begin + j;
+            unsigned int w1;
+            std::memcpy(&w1, state1 + (i >> 1), 4);
+            __m256i c1 = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(
+                _mm_and_si128(_mm_srli_epi16(_mm_cvtsi32_si128((int)w1), 4),
+                              _mm_set1_epi8(0x0F)),
+                _mm_and_si128(_mm_cvtsi32_si128((int)w1), _mm_set1_epi8(0x0F))));
+            __m256 s1 = _mm256_mul_ps(_mm256_sub_ps(
+                _mm256_mul_ps(_mm256_cvtepi32_ps(c1), two15), vone), vam1);
+
+            __m256 gv, pv;
+            if constexpr (std::is_same<T, float>::value) {
+                gv = _mm256_loadu_ps(static_cast<const float*>(g) + i);
+                pv = _mm256_loadu_ps(static_cast<const float*>(p) + i);
+            } else {
+                float gt[8], pt[8];
+                for (int q = 0; q < 8; ++q) {
+                    gt[q] = opt_load<T>(g, i + q);
+                    pt[q] = opt_load<T>(p, i + q);
+                }
+                gv = _mm256_loadu_ps(gt);
+                pv = _mm256_loadu_ps(pt);
+            }
+            const __m256 gv0 = _mm256_mul_ps(gv, vgn);
+            __m256 gused = gv0;
+            if (use_wd) gused = _mm256_add_ps(gused, _mm256_mul_ps(pv, vwd));
+
+            __m256 s1new = s1;
+            __m256 s2v = vzero;
+            if (is_mom) {
+                if (P.step == 1) s1new = gused;
+                else s1new = _mm256_add_ps(_mm256_mul_ps(s1, vb1), gused);
+            } else if (is_lion) {
+                __m256 interp = _mm256_add_ps(_mm256_mul_ps(s1, vb1), _mm256_mul_ps(om1, gv0));
+                __m256 pos = _mm256_cmp_ps(interp, vzero, _CMP_GT_OQ);
+                __m256 neg = _mm256_cmp_ps(interp, vzero, _CMP_LT_OQ);
+                __m256 signv = _mm256_add_ps(_mm256_and_ps(pos, vone), _mm256_and_ps(neg, vneg));
+                s2v = _mm256_mul_ps(vlr, signv);
+                s1new = _mm256_add_ps(_mm256_mul_ps(s1, vb2), _mm256_mul_ps(om2, gv0));
+            } else if (is_rms) {
+                __m256 gg = _mm256_mul_ps(gused, gused);
+                s1new = _mm256_add_ps(_mm256_mul_ps(s1, vb1), _mm256_mul_ps(om1, gg));
+            } else if (is_adagrad) {
+                s1new = _mm256_add_ps(s1, _mm256_mul_ps(gused, gused));
+            }
+
+            __m256 pnew = pv;
+            if (is_mom) {
+                pnew = _mm256_sub_ps(pv, _mm256_mul_ps(vlr, s1new));
+            } else if (is_lion) {
+                if (P.weight_decay > 0.0f) pnew = _mm256_mul_ps(pv, vdecay);
+                pnew = _mm256_sub_ps(pnew, s2v);
+            } else if (is_rms || is_adagrad) {
+                __m256 denom = _mm256_add_ps(_mm256_sqrt_ps(s1new), veps);
+                pnew = _mm256_sub_ps(pv, _mm256_mul_ps(vlr, _mm256_div_ps(gv, denom)));
+            }
+
+            if (skip) {
+                __m256 upd = _mm256_cmp_ps(gv, vzero, _CMP_NEQ_OQ);
+                s1new = _mm256_blendv_ps(s1, s1new, upd);
+                pnew = _mm256_blendv_ps(pv, pnew, upd);
+            }
+
+            if constexpr (std::is_same<T, float>::value) {
+                _mm256_storeu_ps(static_cast<float*>(p) + i, pnew);
+            } else {
+                float ot[8];
+                _mm256_storeu_ps(ot, pnew);
+                for (int q = 0; q < 8; ++q) opt_store<T>(p, i + q, ot[q]);
+            }
+            _mm256_storeu_ps(s1buf + j, s1new);
+            acc1 = _mm256_max_ps(acc1, _mm256_and_ps(s1new, mask4));
+        }
+        for (; j < cnt; ++j) {   // tail: scalar, same codes
+            const long long i = begin + j;
+            const float g_raw = opt_load<T>(g, i);
+            const float p_val = opt_load<T>(p, i);
+            OptElemResult r = opt_update_element<T>(
+                P, qmap1, qmap1, am1, 0.0f, 0.0f, opt4_get(state1, i), 0, 0,
+                g_raw, p_val, true);
+            if (r.update_p)
+                opt_store<T>(p, i, opt_update_p(P, P.optimizer_id, p_val, r.s1, r.s2,
+                                                r.s3, r.s3, true));
+            s1buf[j] = r.s1;
+            n1 = std::fmax(n1, std::isnan(r.s1) ? 0.0f : std::fabs(r.s1));
+        }
+        {
+            float t[8];
+            _mm256_storeu_ps(t, acc1);
+            for (int q = 0; q < 8; ++q) n1 = std::fmax(n1, t[q]);
+        }
+
+        absmax1[b] = n1;
+        const __m256 vin1 = _mm256_set1_ps(n1 > 0.0f ? 1.0f / n1 : 0.0f);
+        int j2 = 0;
+        for (; j2 + 8 <= cnt; j2 += 8) {
+            const long long i = begin + j2;
+            __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_add_ps(
+                _mm256_mul_ps(_mm256_loadu_ps(s1buf + j2), vin1), vone), vlev));
+            q1 = _mm256_min_epi32(_mm256_max_epi32(q1, vzi), v15);
+            __m128i b1 = _mm_packus_epi16(
+                _mm_packus_epi32(_mm256_castsi256_si128(q1),
+                                 _mm256_extracti128_si256(q1, 1)), _mm_setzero_si128());
+            __m128i ev1 = _mm_and_si128(_mm_srli_epi16(b1, 8), m0f);
+            __m128i od1 = _mm_and_si128(b1, m0f);
+            __m128i pk1 = _mm_or_si128(_mm_slli_epi16(od1, 4), ev1);
+            pk1 = _mm_shuffle_epi8(pk1, _mm_setr_epi8(0,2,4,6,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1));
+            std::memcpy(state1 + (i >> 1), &pk1, 4);
+        }
+        for (; j2 < cnt; ++j2) {
+            const long long i = begin + j2;
+            opt4_set(state1, i, n1 > 0.0f ? opt4_quant(s1buf[j2] * (1.0f / n1)) : zc1);
+        }
+    }
+}
+
 #if defined(__GNUC__)
 #pragma GCC pop_options
 #endif
@@ -3793,33 +3962,42 @@ void optimizer_update_4bit_blockwise_cpu(
 
     bool use_avx2 = false;
 #if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-    // AVX2 path covers the 2-state families (adam / ademamix) only; 1-state families stay scalar.
-    use_avx2 = state2 != nullptr && has_avx2_cpu();
+    // both 2-state (adam/ademamix) and 1-state (momentum/lion/rmsprop/adagrad) have AVX2 twins now
+    use_avx2 = has_avx2_cpu();
 #endif
     (void)use_avx2;
 
     switch (dtype) {
     case 0:
 #if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-        if (use_avx2)
-            optimizer_4bit_blockwise_avx2<float>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
-        else
+        if (use_avx2) {
+            if (state2 != nullptr)
+                optimizer_4bit_blockwise_avx2<float>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+            else
+                optimizer_4bit_blockwise_avx2_one<float>(P, g, p, state1, qmap1, absmax1, n);
+        } else
 #endif
             optimizer_4bit_blockwise_scalar<float>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
         break;
     case 1:
 #if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-        if (use_avx2)
-            optimizer_4bit_blockwise_avx2<bf16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
-        else
+        if (use_avx2) {
+            if (state2 != nullptr)
+                optimizer_4bit_blockwise_avx2<bf16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+            else
+                optimizer_4bit_blockwise_avx2_one<bf16_t>(P, g, p, state1, qmap1, absmax1, n);
+        } else
 #endif
             optimizer_4bit_blockwise_scalar<bf16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
         break;
     case 2:
 #if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-        if (use_avx2)
-            optimizer_4bit_blockwise_avx2<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
-        else
+        if (use_avx2) {
+            if (state2 != nullptr)
+                optimizer_4bit_blockwise_avx2<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+            else
+                optimizer_4bit_blockwise_avx2_one<fp16_t>(P, g, p, state1, qmap1, absmax1, n);
+        } else
 #endif
             optimizer_4bit_blockwise_scalar<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
         break;
