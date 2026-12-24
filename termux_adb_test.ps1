@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # termux_adb_test.ps1 - verify the Termux build on a real device over ADB
 # ------------------------------------------------------------
 # NOTE ON ENCODING (deliberate, do not "fix" this):
@@ -53,7 +53,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = "D:\work\bitsandbytes-CPU\bitsandbytes"   # inner build root
+$RepoRoot = Join-Path $PSScriptRoot "bitsandbytes"   # inner build root (this script sits at repo root)
 $Stage    = Join-Path $env:TEMP "termux_stage"
 $TarGz    = Join-Path $env:TEMP "bnb_termux.tar.gz"
 $Bash     = "C:\Program Files\Git\bin\bash.exe"
