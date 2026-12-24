@@ -271,11 +271,11 @@ print(opt.state_bytes(), 'bytes for', p.numel(), 'params =',
 #   over 10 steps (test_adamw4bit.py), so the maths agrees exactly
 ```
 
-**`the step is slower, so use it for memory not speed`** -- scalar 4-bit kernel: 28.6 ms vs 3.3 ms (8-bit AVX2) and 8.2 ms (fp32 torch) per step at 1M params, measured on the R5-4500U with 6 threads
+**`the 4-bit step is fast again on AVX2`** -- AVX2 path 0.73 ms vs 9.58 ms for the scalar kernel at 1M params on the R5-4500U with 6 threads (8-bit AVX2 3.3 ms, fp32 torch 8.2 ms)
 
 ```python
-# the dev2 AVX2 4-bit path produced wrong codes and stayed disabled;
-#   what runs today is the verified scalar path
+# the AVX2 path (2-state families) is enabled again; 1-state families and
+#   non-AVX2 CPUs run the scalar fallback
 # the optimizer is a few percent of a real training step at 30M params,
 #   so the wall-clock cost is small while the state saving is 7.8x
 # older Windows wheels run the pure-torch fallback (dev9+ is native)

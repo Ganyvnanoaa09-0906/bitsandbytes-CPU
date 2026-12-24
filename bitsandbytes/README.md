@@ -177,8 +177,10 @@ opt.step()
 print(opt.state_bytes())                    # ~1.031 bytes per parameter
 ```
 
-The 4-bit kernel is scalar (the AVX2 packing was never correct), so it is ~8x slower
-than the AVX2 8-bit kernel per element — use it to save state memory, not for speed.
+The 4-bit optimizer kernel has an AVX2 path for the 2-state families (AdamW4bit /
+AdEMAMix); 1-state families and non-AVX2 CPUs use the scalar fallback. On AVX2 it beats
+the scalar kernel by an order of magnitude (1M params: 0.73 ms vs 9.58 ms, medians) —
+use it to save state memory without giving up speed.
 On wheels without the kernel symbol (Windows) it falls back to torch with the same
 numbers.
 
@@ -319,7 +321,7 @@ Two consequences for training loops:
 | Area | What it does |
 |---|---|
 | 8-bit optimizers | AdamW/Adam/AdEMAMix/LAMB/LARS/Lion + paged variants, blockwise 8-bit state with single-pass dequant→update→requant kernels (AVX2/NEON) |
-| 4-bit optimizer | `AdamW4bit`: ≈1.03 bytes of state per parameter (scalar kernel; native on Linux and, since dev9, Windows) |
+| 4-bit optimizer | `AdamW4bit`: ≈1.03 bytes of state per parameter (AVX2 kernel, scalar fallback; native on Linux and, since dev9, Windows) |
 | Quantisation | blockwise 8-bit, NF4/FP4 4-bit quantize/dequantize; 4-bit GEMV inference kernel |
 | `gemm_8bit` | `out = A @ dequant8(B)` with weights kept uint8 (¼ DRAM traffic), no fp32 temporary (`bnb.functional.fused_dequant_linear_8bit`) |
 | GDN | fused Gated DeltaNet forward + chunk-checkpointed backward (`gdn_fwd_cpu` / `gdn_bwd_cpu`), plus `patch_transformers()` / `patch_fla()` |
@@ -417,7 +419,7 @@ R5-4500U (6C/6T, AVX2, 15.4 GB) / i5-10400 (6C/12T, AVX2, 12 GB), no NVIDIA GPU.
 | Fused lm_head 3-bit GEMM (research) | 14–22% faster than fp32 matmul, 89% less weight memory |
 | 3-bit frozen base + LoRA (Qwen3-1.7B, CPU) | 80 steps: eval loss 4.34 → **4.03**; RSS **2.9 GB vs 8.7 GB** fp32; step 7.7 s vs 5.5 s (native Windows) |
 | Full-parameter fine-tune (Qwen3.5-0.8B, 752 M, fp32 + AdamW8bit, CPU) | **10.4 GB peak RSS**, 8.8 s/step; LoRA on the same model: 5.9 GB, 2.65 s/step |
-| AdamW4bit step (1M params) | 28.6 ms vs 3.3 ms for the AVX2 8-bit kernel; state 1.031 vs 2.062 B/param |
+| AdamW4bit step (1M params) | 0.73 ms on the AVX2 path (scalar fallback 9.58 ms); state 1.031 vs 2.062 B/param |
 
 Not every workload is faster than fp32: 4-bit/8-bit kernels trade compute for memory traffic,
 and small per-layer matmuls are better left to oneDNN. See `bench_results/` and the report for

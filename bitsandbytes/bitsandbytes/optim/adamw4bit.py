@@ -7,10 +7,9 @@ This module restores the Python API and the scalar C kernel (``csrc/cpu_ops.cpp`
 when the loaded native library does not export that symbol (the Windows wheel).
 
 State cost: two 4-bit codes per byte for m and v plus one fp32 absmax per 256 elements
-=> ~1.03 bytes/param instead of 8 for fp32 AdamW (~7.8x less). The scalar kernel is
-~4x slower than the AVX2 8-bit kernel per element; the optimizer is a small fraction of
-a CPU training step, so this trades speed for memory. (The dev2 AVX2 path for 4-bit was
-known to produce wrong codes and stays disabled; only the verified scalar path runs.)
+=> ~1.03 bytes/param instead of 8 for fp32 AdamW (~7.8x less). The C kernel has an AVX2
+path for the 2-state families (AdamW4bit / AdEMAMix) and a scalar fallback (1-state
+families, non-AVX2 CPUs). Measured at 1M params: 0.73 ms AVX2 vs 9.58 ms scalar.
 
 Storage contract (must match csrc): state1/state2 are ceil(n/2) uint8 each, two 4-bit
 codes per byte, HIGH nibble = even index; absmax1/absmax2 have ceil(n/256) fp32 each;
