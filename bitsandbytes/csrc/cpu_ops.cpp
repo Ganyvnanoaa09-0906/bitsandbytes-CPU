@@ -5046,7 +5046,10 @@ static void bnb_q3bit_gemm_worker(const float* A, int M, const unsigned char* pa
                                   int ntile, int row_start, int row_end) {
     const int nblocks = K / block;
     const int row_stride = (block / 8) * 3;
-    std::vector<float> buf((size_t)ntile * K);
+    // Reuse the per-thread scratch when the OpenMP pool calls us again (saves
+    // a malloc/free + page faults on every q3bit call).
+    static thread_local std::vector<float> buf;
+    buf.resize((size_t)ntile * K);
     for (int n0 = row_start; n0 < row_end; n0 += ntile) {
         const int nt = std::min(ntile, row_end - n0);
         for (int t = 0; t < nt; ++t) {
@@ -5079,6 +5082,17 @@ void q3bit_gemm_cpu(const float* A, int M, const unsigned char* packed, const fl
         nthreads = (int)std::thread::hardware_concurrency();
         if (nthreads <= 0) nthreads = 1;
     }
+#if defined(HAS_OPENMP) || defined(_OPENMP)
+    // OpenMP reuses its thread pool: no std::thread create/join per call.
+    #pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int th = 0; th < nthreads; ++th) {
+        const int row_start = (int)((long long)N * th / nthreads);
+        const int row_end = (int)((long long)N * (th + 1) / nthreads);
+        if (row_start < row_end)
+            bnb_q3bit_gemm_worker(A, M, packed, absmax, C, N, K, block,
+                                  ntile, row_start, row_end);
+    }
+#else
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthreads);
     for (int th = 0; th < nthreads; ++th) {
@@ -5089,6 +5103,7 @@ void q3bit_gemm_cpu(const float* A, int M, const unsigned char* packed, const fl
                              ntile, row_start, row_end);
     }
     for (auto& th : threads) th.join();
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -5105,7 +5120,8 @@ struct BnbQ3GemmTCtx {
 
 static void bnb_q3bit_gemm_t_worker(const BnbQ3GemmTCtx* ctx, float* part) {
     const int nblocks = ctx->K / ctx->block;
-    std::vector<float> buf((size_t)ctx->ntile * ctx->K);
+    static thread_local std::vector<float> buf;
+    buf.resize((size_t)ctx->ntile * ctx->K);
     for (size_t i = 0; i < (size_t)ctx->M * ctx->K; ++i) part[i] = 0.0f;
     for (int n0 = ctx->row_start; n0 < ctx->row_end; n0 += ctx->ntile) {
         const int nt = std::min(ctx->ntile, ctx->row_end - n0);
@@ -5223,6 +5239,18 @@ void q3bit_gemm_t_cpu(const float* dY, int M, const unsigned char* packed,
     const int row_stride = (block / 8) * 3;
     std::vector<std::vector<float>> partials((size_t)nthreads);
     std::vector<BnbQ3GemmTCtx> ctxs((size_t)nthreads);
+#if defined(HAS_OPENMP) || defined(_OPENMP)
+    #pragma omp parallel for num_threads(nthreads) schedule(static)
+    for (int t = 0; t < nthreads; ++t) {
+        const int row_start = (int)((long long)N * t / nthreads);
+        const int row_end = (int)((long long)N * (t + 1) / nthreads);
+        if (row_start >= row_end) continue;
+        partials[t].assign((size_t)M * K, 0.0f);
+        ctxs[t] = BnbQ3GemmTCtx{dY, packed, absmax, M, N, K, block, ntile, row_start,
+                                row_end, row_stride};
+        bnb_q3bit_gemm_t_worker(&ctxs[t], partials[t].data());
+    }
+#else
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthreads);
     for (int t = 0; t < nthreads; ++t) {
@@ -5235,6 +5263,7 @@ void q3bit_gemm_t_cpu(const float* dY, int M, const unsigned char* packed,
         threads.emplace_back(bnb_q3bit_gemm_t_worker, &ctxs[t], partials[t].data());
     }
     for (auto& th : threads) th.join();
+#endif
     for (size_t i = 0; i < (size_t)M * K; ++i) dX[i] = 0.0f;
     for (auto& part : partials) {
         for (size_t i = 0; i < (size_t)M * K; ++i) dX[i] += part[i];
