@@ -1,0 +1,31 @@
+# TurboWan2.1-T2V-1.3B-480P on CPU（2026-12-26）
+
+模型：`TurboDiffusion/TurboWan2.1-T2V-1.3B-480P`（hf-mirror），
+`TurboWan2.1-T2V-1.3B-480P.pth` **2.84 GB bf16**，
+sha256 `a067945b…c78149574` = hf tree 的 lfs oid（核过）。
+下载：hf-mirror 单流被限速 ~50 KB/s（还提示 egress 限额）；**20 线程 Range** 跑到 ~3.3 MB/s，
+2840 MB / 1746 s（`_dl_parallel.py`）。落 `D:\work\textmodel\turbowan-1.3b-480p\`。
+
+## 载入（脚本 `scripts/wan/turbowan_run.py`）
+
+- Turbo ckpt 是原版 Wan 键名（885 张量）：**825** 张可用 `wan21_convert.map_key` 映到
+  diffusers `WanTransformer3DModel`；**60** 张是 SLA 的 `blocks.N.self_attn.attn_op.local_attn.proj_l.{weight,bias}`
+  （每层 128×128 + 128 bias）→ 我们跑 **original attention，丢掉不用**。
+- `patch_embedding.weight` 是 flatten 的 `(1536,64)`，要 reshape 回 `(1536,16,1,2,2)`。
+- 照旧 NF4 量化 300 个 Linear（`wan_lora_smoke.quantize_linears`），`.rope` 用 `WanRotaryPosEmbed` 重建。
+- 采样器照 TurboDiffusion `wan2.1_t2v_infer.py` 的 rCM 公式：
+  `t_steps=sin(θ)/(cosθ+sinθ)`，θ=[atan(σmax=80), 1.5,1.4,1.0 (前 steps−1 个), 0]
+  → `[0.9877, 0.9338, 0.8529, 0.609, 0]`；
+  `x=noise*t0`；每步 `v=model(x, t*1000)`（**无 CFG**，单前向）；`x=(1−t_next)(x−t_cur·v)+t_next·noise`。
+- 文本：`_wan_caption_hidden.pt[0]`（cap 第 0 条长英文 prompt，dataset elf cosplay）。
+
+## 实测
+
+| 配置 | 时间 | 说明 |
+|---|---|---|
+| 256² × 9 帧, 4 步 | **105.3 s**（采样 55.4 s ≈ 13.8 s/步 + VAE decode 33.8 s）| 白发 elf 卡通人像 |
+| 480p(832×480) × 9 帧, 4 步 | **443.4 s**（~7.4 min；decode 146.9 s）| 绿翼精灵 elf，832×480 |
+| 480p × 81 帧(5s), 4 步 | **采样 4703 s = 78.4 min**（每步 1229/1185/1153/1135 s）| 采完 **decode 段 0xC0000005**（81 帧 480p VAE 解码 OOM）；且 latent 没先存（已在 repo 脚本里补上 `_latent_pre_decode.npy` 保存）|
+
+产物：`D:\work\_turbowan_out\`（`test_256_9f*`, `480p_9f*` 的 png/npy）。
+480p 81 帧的完整视频**没拿到**（decode 崩了）。下一步：分段/chunked VAE decode + 先存 latent。
