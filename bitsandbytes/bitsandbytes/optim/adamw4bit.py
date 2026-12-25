@@ -6,7 +6,8 @@ This module restores the Python API and the scalar C kernel (``csrc/cpu_ops.cpp`
 ``coptimizer_update_4bit_blockwise_cpu``); it falls back to a pure-torch implementation
 when the loaded native library does not export that symbol (the Windows wheel).
 
-State cost: two 4-bit codes per byte for m and v plus one fp32 absmax per 256 elements
+Params may be float32, bfloat16 or float16 (kernel dtype 0/1/2); the optimizer state
+is always the 4-bit layout. State cost: two 4-bit codes per byte for m and v plus one fp32 absmax per 256 elements
 => ~1.03 bytes/param instead of 8 for fp32 AdamW (~7.8x less). The C kernel has an AVX2
 path for all families (AdamW4bit / AdEMAMix and the 1-state momentum / lion /
 rmsprop / adagrad), with a scalar fallback for non-AVX2 CPUs. Measured at 1M params:
@@ -175,7 +176,7 @@ def _fallback_step(opt: "AdamW4bit", group: dict, p: torch.Tensor) -> None:
 
 
 class AdamW4bit(torch.optim.Optimizer):
-    """CPU 4-bit blockwise AdamW; drop-in for ``torch.optim.AdamW`` on fp32 params.
+    """CPU 4-bit blockwise AdamW; drop-in for ``torch.optim.AdamW`` on fp32/bf16/fp16 params.
 
     >>> opt = AdamW4bit(model.parameters(), lr=1e-4, weight_decay=0.01)
     """
@@ -199,8 +200,10 @@ class AdamW4bit(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                if p.dtype != torch.float32:
-                    raise TypeError("AdamW4bit supports fp32 params only; got %s" % p.dtype)
+                if p.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                    raise TypeError("AdamW4bit supports fp32/bf16/fp16 params only; got %s" % p.dtype)
+                if p.grad.dtype != p.dtype:
+                    raise TypeError("AdamW4bit: grad dtype %s != param dtype %s" % (p.grad.dtype, p.dtype))
                 if not p.is_contiguous():
                     p.data = p.data.contiguous()
                 g = p.grad
@@ -220,6 +223,7 @@ class AdamW4bit(torch.optim.Optimizer):
                     st["step"] = 0
                 st["step"] += 1
                 b1, b2 = group["betas"]
+                dtype_id = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}[p.dtype]
                 lib.coptimizer_update_4bit_blockwise_cpu(
                     OPT_ADAM,
                     g.data_ptr(), p.data_ptr(),
@@ -231,7 +235,7 @@ class AdamW4bit(torch.optim.Optimizer):
                     ctypes.cast(self._qmap.data_ptr(), ctypes.POINTER(ctypes.c_float)),
                     ctypes.cast(st["absmax1"].data_ptr(), ctypes.POINTER(ctypes.c_float)),
                     ctypes.cast(st["absmax2"].data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                    group["weight_decay"], 1.0, 0, n, 0,
+                    group["weight_decay"], 1.0, 0, n, dtype_id,
                 )
         return loss
 

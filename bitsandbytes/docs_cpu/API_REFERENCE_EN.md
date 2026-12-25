@@ -293,7 +293,7 @@ unchanged.
 
 ```python
 # 1. torch.optim.AdamW is NOT replaced: this is a separate class, and
-#    AdamW4bit requires fp32 params (the kernel's dtype 0).
+#    AdamW4bit accepts fp32 / bfloat16 / float16 params (kernel dtype 0/1/2).
 # 2. blocksize is compiled in at 256; passing another value raises.
 # 3. older Windows wheels (< dev9) do not export
 #    coptimizer_update_4bit_blockwise_cpu (pre-dev9 Windows wheels),
