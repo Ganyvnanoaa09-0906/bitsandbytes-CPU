@@ -59,14 +59,14 @@ def _native():
     except Exception:  # noqa: BLE001 - no native library is a supported configuration
         return None
     _F = ctypes.c_float
-    _U8P = ctypes.POINTER(ctypes.c_ubyte)
-    _FP = ctypes.POINTER(_F)
+    # all pointer arguments are c_void_p: the call site passes data_ptr() ints
+    # directly, which avoids six ctypes.cast() calls per parameter per step.
     fn = lib.coptimizer_update_4bit_blockwise_cpu
     fn.restype = None
     fn.argtypes = [
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, _U8P, _U8P,
-        _F, _F, _F, _F, _F, ctypes.c_int, _F, _FP, _FP, _FP, _FP,
-        _F, _F, ctypes.c_int, ctypes.c_longlong, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        _F, _F, _F, _F, _F, ctypes.c_int, _F, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, _F, _F, ctypes.c_int, ctypes.c_longlong, ctypes.c_int,
     ]
     _NATIVE = lib
     return _NATIVE
@@ -196,6 +196,7 @@ class AdamW4bit(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         lib = _native()
+        qmap_ptr = self._qmap.data_ptr()
         for group in self.param_groups:
             for p in group["params"]:
                 if p.grad is None:
@@ -227,14 +228,11 @@ class AdamW4bit(torch.optim.Optimizer):
                 lib.coptimizer_update_4bit_blockwise_cpu(
                     OPT_ADAM,
                     g.data_ptr(), p.data_ptr(),
-                    ctypes.cast(st["state1"].data_ptr(), ctypes.POINTER(ctypes.c_ubyte)),
-                    ctypes.cast(st["state2"].data_ptr(), ctypes.POINTER(ctypes.c_ubyte)),
+                    st["state1"].data_ptr(), st["state2"].data_ptr(),
                     b1, b2, 0.0, 0.0, group["eps"],
                     st["step"], group["lr"],
-                    ctypes.cast(self._qmap.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                    ctypes.cast(self._qmap.data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                    ctypes.cast(st["absmax1"].data_ptr(), ctypes.POINTER(ctypes.c_float)),
-                    ctypes.cast(st["absmax2"].data_ptr(), ctypes.POINTER(ctypes.c_float)),
+                    qmap_ptr, qmap_ptr,
+                    st["absmax1"].data_ptr(), st["absmax2"].data_ptr(),
                     group["weight_decay"], 1.0, 0, n, dtype_id,
                 )
         return loss
