@@ -1,4 +1,4 @@
-## v0.50.2.dev16 (unreleased) — 2-bit σ-Lloyd–Max weights + mixed precision; 4-bit optimizer expansion
+## v0.50.2.dev17 (unreleased) — 2-bit σ-Lloyd–Max weights + mixed precision; 4-bit optimizer expansion
 
 **2-bit weights: σ-Lloyd–Max quantiser + SD1.5 mixed precision** (script level, not in the wheel)
 

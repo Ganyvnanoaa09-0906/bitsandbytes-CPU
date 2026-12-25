@@ -466,7 +466,7 @@ kernel the import fails loudly.
 **Storage**: 2-bit 2.5 bits/weight, 3-bit 3.5 bits/weight (block=64), against 4.5 for the 4-bit path and
 32 for fp32. Script-level components, not in the wheel.
 
-### 3.10.1 sigma-Lloyd-Max 2-bit weights and mixed precision (dev16)
+### 3.10.1 sigma-Lloyd-Max 2-bit weights and mixed precision (dev17)
 
 **Quantiser** (`scripts/lib/quant_lm.py`): block 64, scale = block RMS **sigma** (not absmax),
 levels = the Gaussian Lloyd-Max optimum: +-0.4528 sigma and +-1.5104 sigma (boundary +-0.9816 sigma).

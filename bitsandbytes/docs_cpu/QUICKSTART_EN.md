@@ -646,7 +646,7 @@ w3 = dequantize_n(packed3, absmax3, meta3)
 ⚠️ **Status: script-level components (repo root), not in the wheel**; they are the reference
 implementation of the format and its measurements, not part of the training path.
 
-**dev16: sigma-Lloyd-Max 2-bit and mixed precision** (`scripts/lib/quant_lm.py`,
+**dev17: sigma-Lloyd-Max 2-bit and mixed precision** (`scripts/lib/quant_lm.py`,
 `bench_results/2bit_lm.md`): block RMS sigma scale + Gaussian Lloyd-Max 4 levels
 (+-0.4528 sigma / +-1.5104 sigma, boundary +-0.9816 sigma) -- Qwen3-1.7B relL2 0.55 -> **0.35**;
 32x32 AR val loss **6.8419 vs fp32 6.9276** (0.09 lower, consistent on two checkpoints).
