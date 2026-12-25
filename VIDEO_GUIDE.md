@@ -569,3 +569,17 @@ anime 6B 口味偏插画（轮廓锐、细节被美化）；要写实可以用 x
 自动把本 worktree 的 `bitsandbytes` 插到 sys.path 最前，bnb dev17）。
 ⚠️ 这是**梯度通路 smoke**（随机 target），不是“学到运动”；真数据训练（视频数据集 + 文本条件）还没做。
 细节：`bench_results/wan_lora_4bit_smoke.md`。
+
+### 9.1 真实数据 flow-matching（2026-12-25）
+
+- 数据：`D:\work\video_mvp\data\data_S128_T16_caps.pt`（16 clips，128²、16 帧、带 caption）。
+  取每 clip 前 9 帧 → 官方 `WanVAE.encode`（scale=mean,1/std）→ **`(16,16,3,16,16)`**，
+  16 clip 共 69.7 s（~4.4 s/clip）。存 `D:\work\_wan_real_latents.pt`。
+- 文本：用官方 `ref_wan/wan/modules/t5.py`（mmap block 流式）编码 16 条 caption →
+  **`(16,512,4096)`**（token 长度 41–46，259 s）。存 `D:\work\_wan_caption_hidden.pt`。
+- 训练：同 §9 的 4bit 基座 + LoRA（r4，2.95M），`AdamW4bit lr=1e-4`；flow matching
+  σ~U(0,1)，xt=(1−σ)x0+σ ε，target=ε−x0，timestep=round(σ·1000)。30 步轮转 clip。
+- 结果：**30 步 10.5–19.3 s/步（均 12.3 s），RSS ~7.2 GB**；loss 前 10 步均值 **0.709** → 后 10 步 **0.448**
+  （每步 clip+σ 不同，单步噪声大：min 0.207 / max 1.255）。
+
+脚本：`scripts/wan/wan_lora_real_train.py`。还没做：带 LoRA 的采样质量对照 / held-out 评估。
