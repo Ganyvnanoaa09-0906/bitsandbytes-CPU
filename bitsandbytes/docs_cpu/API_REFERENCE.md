@@ -288,6 +288,11 @@ print(opt.state_bytes(), 'bytes for', p.numel(), 'params =',
 `AdamW(optim_bits=4)` 与 `AdamW4bit` 逐位一致。`min_8bit_size` 仍生效（小于它的参数保留
 fp32 状态）。独立的 `AdamW4bit` 类不变。
 
+**`小参数组的 foreach`** —— `AdamW4bit` 在一组里 >= 8 个同 dtype 参数时每组只打一次 ctypes
+调用（`coptimizer_update_4bit_blockwise_multi_cpu`：指针/step/长度按参数数组传，共享超参用标量）。
+R5 上 1000×1024 参数每步：15.0 ms → 去掉每参数 `ctypes.cast` 后 9.7 ms → foreach **7.0 ms**。
+混合 dtype 或 < 8 个参数仍走逐参数路径（结果逐位一致）。
+
 **`traps`** -- the failure modes seen while building this, each one silent at first
 
 ```python

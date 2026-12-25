@@ -938,6 +938,29 @@ void coptimizer_update_4bit_blockwise_cpu(
     );
 }
 
+// ---------------------------------------------------------------------------
+// Multi-tensor ("foreach") 4-bit blockwise optimizer step: one ctypes call for
+// a whole group of tensors. All arrays are length nt; per-tensor entries carry
+// their own pointers / n / step / dtype (AdamW4bit uses same betas/lr per group).
+// ---------------------------------------------------------------------------
+void coptimizer_update_4bit_blockwise_multi_cpu(
+    int nt, int optimizer_id, int dtype,
+    void* const* gs, void* const* ps,
+    unsigned char* const* s1s, unsigned char* const* s2s,
+    const float* const* q1s, const float* const* q2s,
+    float* const* am1s, float* const* am2s,
+    const int* steps, const long long* ns,
+    float beta1, float beta2, float beta3, float alpha, float eps, float lr,
+    float weight_decay, float gnorm_scale, int skip_zeros
+) {
+    for (int i = 0; i < nt; ++i) {
+        optimizer_update_4bit_blockwise_cpu(
+            optimizer_id, gs[i], ps[i], s1s[i], s2s[i], beta1, beta2, beta3, alpha, eps,
+            steps[i], lr, q1s[i], q2s[i], am1s[i], am2s[i], weight_decay, gnorm_scale, skip_zeros != 0, ns[i], dtype
+        );
+    }
+}
+
 #if defined(__AVX512F__) && defined(__AVX512BF16__)
 void gemv_4bit_inference_cpu_fp4_bf16(
     int64_t M, int64_t N, int64_t K, const bf16_t* __restrict__ x, const unsigned char* __restrict__ w,

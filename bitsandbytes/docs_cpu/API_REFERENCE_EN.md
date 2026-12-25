@@ -289,6 +289,13 @@ kernel ids; `AdamW(optim_bits=4)` is bit-identical to `AdamW4bit`. `min_8bit_siz
 still applies (params below it keep fp32 state). The standalone `AdamW4bit` class is
 unchanged.
 
+**`foreach for groups of small parameters`** -- `AdamW4bit` takes one ctypes call per
+group when it has >= 8 same-dtype params (`coptimizer_update_4bit_blockwise_multi_cpu`:
+per-param arrays for pointers/steps/sizes, shared hyperparams as scalars). 1000 x 1024
+params per step on the R5: 15.0 ms -> 9.7 ms after removing the per-param `ctypes.cast`
+calls -> **7.0 ms** with foreach. Mixed-dtype groups and < 8 params keep the
+per-parameter path (bit-identical results).
+
 **`traps`** -- the failure modes seen while building this, each one silent at first
 
 ```python

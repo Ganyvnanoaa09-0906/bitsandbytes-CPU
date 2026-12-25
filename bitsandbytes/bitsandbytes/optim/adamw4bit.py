@@ -68,6 +68,13 @@ def _native():
         _F, _F, _F, _F, _F, ctypes.c_int, _F, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, _F, _F, ctypes.c_int, ctypes.c_longlong, ctypes.c_int,
     ]
+    mfn = lib.coptimizer_update_4bit_blockwise_multi_cpu
+    mfn.restype = None
+    _PI = ctypes.POINTER(ctypes.c_int)
+    _PP = ctypes.POINTER(ctypes.c_void_p)
+    _PF = ctypes.POINTER(_F)
+    mfn.argtypes = ([ctypes.c_int] * 3 + [_PP] * 8 + [_PI, ctypes.POINTER(ctypes.c_longlong)]
+                    + [_F] * 8 + [ctypes.c_int])
     _NATIVE = lib
     return _NATIVE
 
@@ -196,45 +203,96 @@ class AdamW4bit(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         lib = _native()
+        if lib is None:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    if p.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                        raise TypeError("AdamW4bit supports fp32/bf16/fp16 params only; got %s" % p.dtype)
+                    if p.grad.dtype != p.dtype:
+                        raise TypeError("AdamW4bit: grad dtype %s != param dtype %s" % (p.grad.dtype, p.dtype))
+                    if not p.is_contiguous():
+                        p.data = p.data.contiguous()
+                    if not p.grad.is_contiguous():
+                        p.grad = p.grad.contiguous()
+                    _fallback_step(self, group, p)
+            return loss
+
         qmap_ptr = self._qmap.data_ptr()
+        ci = ctypes.c_int
+        cf = ctypes.c_float
+        cv = ctypes.c_void_p
+        cll = ctypes.c_longlong
         for group in self.param_groups:
+            lr = group["lr"]
+            b1, b2 = group["betas"]
+            eps = group["eps"]
+            wd = group["weight_decay"]
+            gs = []
+            ps = []
+            s1s = []
+            s2s = []
+            am1s = []
+            am2s = []
+            ns = []
+            steps = []
+            dts = []
             for p in group["params"]:
-                if p.grad is None:
+                g = p.grad
+                if g is None:
                     continue
-                if p.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                if p.dtype is torch.float32:
+                    dtype_id = 0
+                elif p.dtype is torch.bfloat16:
+                    dtype_id = 1
+                elif p.dtype is torch.float16:
+                    dtype_id = 2
+                else:
                     raise TypeError("AdamW4bit supports fp32/bf16/fp16 params only; got %s" % p.dtype)
-                if p.grad.dtype != p.dtype:
-                    raise TypeError("AdamW4bit: grad dtype %s != param dtype %s" % (p.grad.dtype, p.dtype))
+                if g.dtype != p.dtype:
+                    raise TypeError("AdamW4bit: grad dtype %s != param dtype %s" % (g.dtype, p.dtype))
                 if not p.is_contiguous():
                     p.data = p.data.contiguous()
-                g = p.grad
                 if not g.is_contiguous():
                     g = g.contiguous()
-                if lib is None:
-                    _fallback_step(self, group, p)
-                    continue
                 n = p.numel()
-                blocks = (n + BLOCKSIZE - 1) // BLOCKSIZE
                 st = self.state[p]
                 if "state1" not in st:
                     st["state1"] = torch.zeros((n + 1) // 2, dtype=torch.uint8)
                     st["state2"] = torch.zeros((n + 1) // 2, dtype=torch.uint8)
-                    st["absmax1"] = torch.zeros(blocks, dtype=torch.float32)
-                    st["absmax2"] = torch.zeros(blocks, dtype=torch.float32)
+                    st["absmax1"] = torch.zeros((n + BLOCKSIZE - 1) // BLOCKSIZE, dtype=torch.float32)
+                    st["absmax2"] = torch.zeros((n + BLOCKSIZE - 1) // BLOCKSIZE, dtype=torch.float32)
                     st["step"] = 0
                 st["step"] += 1
-                b1, b2 = group["betas"]
-                dtype_id = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}[p.dtype]
-                lib.coptimizer_update_4bit_blockwise_cpu(
-                    OPT_ADAM,
-                    g.data_ptr(), p.data_ptr(),
-                    st["state1"].data_ptr(), st["state2"].data_ptr(),
-                    b1, b2, 0.0, 0.0, group["eps"],
-                    st["step"], group["lr"],
-                    qmap_ptr, qmap_ptr,
-                    st["absmax1"].data_ptr(), st["absmax2"].data_ptr(),
-                    group["weight_decay"], 1.0, 0, n, dtype_id,
-                )
+                gs.append(g.data_ptr())
+                ps.append(p.data_ptr())
+                s1s.append(st["state1"].data_ptr())
+                s2s.append(st["state2"].data_ptr())
+                am1s.append(st["absmax1"].data_ptr())
+                am2s.append(st["absmax2"].data_ptr())
+                ns.append(n)
+                steps.append(st["step"])
+                dts.append(dtype_id)
+            k = len(gs)
+            if k == 0:
+                continue
+            if k < 8 or len(set(dts)) != 1:
+                for i in range(k):
+                    lib.coptimizer_update_4bit_blockwise_cpu(
+                        OPT_ADAM, gs[i], ps[i], s1s[i], s2s[i],
+                        b1, b2, 0.0, 0.0, eps, steps[i], lr,
+                        qmap_ptr, qmap_ptr, am1s[i], am2s[i], wd, 1.0, 0, ns[i], dts[i],
+                    )
+                continue
+            lib.coptimizer_update_4bit_blockwise_multi_cpu(
+                k, OPT_ADAM, dts[0],
+                (cv * k)(*gs), (cv * k)(*ps), (cv * k)(*s1s), (cv * k)(*s2s),
+                (cv * k)(*([qmap_ptr] * k)), (cv * k)(*([qmap_ptr] * k)),
+                (cv * k)(*am1s), (cv * k)(*am2s),
+                (ci * k)(*steps), (cll * k)(*ns),
+                b1, b2, 0.0, 0.0, eps, lr, wd, 1.0, 0,
+            )
         return loss
 
     def state_bytes(self) -> int:
