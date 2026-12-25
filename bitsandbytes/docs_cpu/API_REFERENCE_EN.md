@@ -296,6 +296,12 @@ params per step on the R5: 15.0 ms -> 9.7 ms after removing the per-param `ctype
 calls -> **7.0 ms** with foreach. Mixed-dtype groups and < 8 params keep the
 per-parameter path (bit-identical results).
 
+**`blocksize is configurable: 64 / 128 / 256 / 512 / 1024`** -- `AdamW4bit(..., blocksize=bs)`
+(the 4-bit kernels are templated on it). Larger blocks save state memory; smaller blocks
+quantise more precisely: state is 1.125 B/param at 64, 1.031 at 256, 1.008 at 1024. 20-step
+relL2 vs fp32 AdamW: 9.6e-3 (64) ... 1.31e-2 (1024). Default remains 256; the unified
+`optim_bits=4` classes still use 256.
+
 **`traps`** -- the failure modes seen while building this, each one silent at first
 
 ```python

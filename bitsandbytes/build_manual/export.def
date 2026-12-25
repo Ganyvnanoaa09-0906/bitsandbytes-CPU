@@ -29,6 +29,7 @@ EXPORTS
     cgemm_8bit_inference_cpu_fp32
     coptimizer_update_8bit_blockwise_cpu
     coptimizer_update_4bit_blockwise_cpu
+    coptimizer_update_4bit_blockwise_cpu_bs
     coptimizer_update_4bit_blockwise_multi_cpu
     cbdequantize_3bit_cpu
     cbdequantize_2bit_cpu

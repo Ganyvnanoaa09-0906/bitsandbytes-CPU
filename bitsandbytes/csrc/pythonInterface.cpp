@@ -934,7 +934,20 @@ void coptimizer_update_4bit_blockwise_cpu(
 ) {
     optimizer_update_4bit_blockwise_cpu(
         optimizer_id, g, p, state1, state2, beta1, beta2, beta3, alpha, eps, step, lr, qmap1, qmap2, absmax1,
-        absmax2, weight_decay, gnorm_scale, skip_zeros != 0, n, dtype
+        absmax2, weight_decay, gnorm_scale, skip_zeros != 0, n, dtype, 256
+    );
+}
+
+// Same as above, with an explicit block size (64/128/256/512/1024).
+void coptimizer_update_4bit_blockwise_cpu_bs(
+    int optimizer_id, void* g, void* p, unsigned char* state1, unsigned char* state2, float beta1, float beta2,
+    float beta3, float alpha, float eps, int step, float lr, const float* qmap1, const float* qmap2,
+    float* absmax1, float* absmax2, float weight_decay, float gnorm_scale, int skip_zeros, long long n, int dtype,
+    int blocksize
+) {
+    optimizer_update_4bit_blockwise_cpu(
+        optimizer_id, g, p, state1, state2, beta1, beta2, beta3, alpha, eps, step, lr, qmap1, qmap2, absmax1,
+        absmax2, weight_decay, gnorm_scale, skip_zeros != 0, n, dtype, blocksize
     );
 }
 
@@ -951,12 +964,13 @@ void coptimizer_update_4bit_blockwise_multi_cpu(
     float* const* am1s, float* const* am2s,
     const int* steps, const long long* ns,
     float beta1, float beta2, float beta3, float alpha, float eps, float lr,
-    float weight_decay, float gnorm_scale, int skip_zeros
+    float weight_decay, float gnorm_scale, int skip_zeros, int blocksize
 ) {
     for (int i = 0; i < nt; ++i) {
         optimizer_update_4bit_blockwise_cpu(
             optimizer_id, gs[i], ps[i], s1s[i], s2s[i], beta1, beta2, beta3, alpha, eps,
-            steps[i], lr, q1s[i], q2s[i], am1s[i], am2s[i], weight_decay, gnorm_scale, skip_zeros != 0, ns[i], dtype
+            steps[i], lr, q1s[i], q2s[i], am1s[i], am2s[i], weight_decay, gnorm_scale, skip_zeros != 0, ns[i], dtype,
+            blocksize
         );
     }
 }

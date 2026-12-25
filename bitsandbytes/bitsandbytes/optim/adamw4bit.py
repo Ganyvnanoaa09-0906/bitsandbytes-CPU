@@ -34,6 +34,7 @@ import torch
 __all__ = ["AdamW4bit", "native_available", "BLOCKSIZE"]
 
 BLOCKSIZE = 256          # must equal kOptBlockSize in csrc/cpu_ops.cpp
+BLOCK_SIZES = (64, 128, 256, 512, 1024)   # compiled instantiations
 OPT_ADAM = 0
 
 _NATIVE = None
@@ -74,7 +75,10 @@ def _native():
     _PP = ctypes.POINTER(ctypes.c_void_p)
     _PF = ctypes.POINTER(_F)
     mfn.argtypes = ([ctypes.c_int] * 3 + [_PP] * 8 + [_PI, ctypes.POINTER(ctypes.c_longlong)]
-                    + [_F] * 8 + [ctypes.c_int])
+                    + [_F] * 8 + [ctypes.c_int, ctypes.c_int])
+    bfn = lib.coptimizer_update_4bit_blockwise_cpu_bs
+    bfn.restype = None
+    bfn.argtypes = fn.argtypes + [ctypes.c_int]
     _NATIVE = lib
     return _NATIVE
 
@@ -122,9 +126,10 @@ def _pack4(codes: torch.Tensor) -> torch.Tensor:
 
 def _fallback_step(opt: "AdamW4bit", group: dict, p: torch.Tensor) -> None:
     """Pure-torch equivalent of the scalar C kernel (same arithmetic, same packing)."""
+    BS = opt.blocksize
     g = p.grad
     n = p.numel()
-    blocks = (n + BLOCKSIZE - 1) // BLOCKSIZE
+    blocks = (n + BS - 1) // BS
     st = opt.state[p]
     if "state1" not in st:
         st["state1"] = torch.zeros((n + 1) // 2, dtype=torch.uint8)
@@ -136,7 +141,7 @@ def _fallback_step(opt: "AdamW4bit", group: dict, p: torch.Tensor) -> None:
     step = st["step"]
     beta1, beta2 = group["betas"]
     eps, lr, wd = group["eps"], group["lr"], group["weight_decay"]
-    pad = blocks * BLOCKSIZE - n
+    pad = blocks * BS - n
     gf = g.detach().float().reshape(-1)
     pf = p.detach().float().reshape(-1)
     if pad:
@@ -144,17 +149,17 @@ def _fallback_step(opt: "AdamW4bit", group: dict, p: torch.Tensor) -> None:
         pf = torch.cat([pf, torch.zeros(pad)])
     s1 = _QMAP[_unpack4(st["state1"], n)].to(torch.float32)
     s2 = _QMAP[_unpack4(st["state2"], n)].to(torch.float32)
-    am1 = st["absmax1"].repeat_interleave(BLOCKSIZE)[:n]
-    am2 = st["absmax2"].repeat_interleave(BLOCKSIZE)[:n]
+    am1 = st["absmax1"].repeat_interleave(BS)[:n]
+    am2 = st["absmax2"].repeat_interleave(BS)[:n]
     if pad:
         s1 = torch.cat([s1, torch.zeros(pad)])
         s2 = torch.cat([s2, torch.zeros(pad)])
         am1 = torch.cat([am1, torch.zeros(pad)])
         am2 = torch.cat([am2, torch.zeros(pad)])
-    s1 = (s1 * am1).view(blocks, BLOCKSIZE)
-    s2 = (s2 * am2).view(blocks, BLOCKSIZE)
-    gv = gf.view(blocks, BLOCKSIZE)
-    pv = pf.view(blocks, BLOCKSIZE)
+    s1 = (s1 * am1).view(blocks, BS)
+    s2 = (s2 * am2).view(blocks, BS)
+    gv = gf.view(blocks, BS)
+    pv = pf.view(blocks, BS)
     s2 = s2 * beta2 + (1.0 - beta2) * gv * gv
     s1 = s1 * beta1 + (1.0 - beta1) * gv
     c1 = 1.0 - beta1 ** step
@@ -190,10 +195,11 @@ class AdamW4bit(torch.optim.Optimizer):
 
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
                  weight_decay=0.0, blocksize=BLOCKSIZE):
-        if blocksize != BLOCKSIZE:
-            raise ValueError("blocksize must be %d (compiled into cpu_ops.cpp)" % BLOCKSIZE)
+        if blocksize not in BLOCK_SIZES:
+            raise ValueError("blocksize must be one of %s (compiled into cpu_ops.cpp)" % (BLOCK_SIZES,))
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps,
                                       weight_decay=weight_decay))
+        self.blocksize = blocksize
         self._qmap = _QMAP.clone()
 
     @torch.no_grad()
@@ -261,8 +267,8 @@ class AdamW4bit(torch.optim.Optimizer):
                 if "state1" not in st:
                     st["state1"] = torch.zeros((n + 1) // 2, dtype=torch.uint8)
                     st["state2"] = torch.zeros((n + 1) // 2, dtype=torch.uint8)
-                    st["absmax1"] = torch.zeros((n + BLOCKSIZE - 1) // BLOCKSIZE, dtype=torch.float32)
-                    st["absmax2"] = torch.zeros((n + BLOCKSIZE - 1) // BLOCKSIZE, dtype=torch.float32)
+                    st["absmax1"] = torch.zeros((n + self.blocksize - 1) // self.blocksize, dtype=torch.float32)
+                    st["absmax2"] = torch.zeros((n + self.blocksize - 1) // self.blocksize, dtype=torch.float32)
                     st["step"] = 0
                 st["step"] += 1
                 gs.append(g.data_ptr())
@@ -279,10 +285,10 @@ class AdamW4bit(torch.optim.Optimizer):
                 continue
             if k < 8 or len(set(dts)) != 1:
                 for i in range(k):
-                    lib.coptimizer_update_4bit_blockwise_cpu(
+                    lib.coptimizer_update_4bit_blockwise_cpu_bs(
                         OPT_ADAM, gs[i], ps[i], s1s[i], s2s[i],
                         b1, b2, 0.0, 0.0, eps, steps[i], lr,
-                        qmap_ptr, qmap_ptr, am1s[i], am2s[i], wd, 1.0, 0, ns[i], dts[i],
+                        qmap_ptr, qmap_ptr, am1s[i], am2s[i], wd, 1.0, 0, ns[i], dts[i], self.blocksize,
                     )
                 continue
             lib.coptimizer_update_4bit_blockwise_multi_cpu(
@@ -291,7 +297,7 @@ class AdamW4bit(torch.optim.Optimizer):
                 (cv * k)(*([qmap_ptr] * k)), (cv * k)(*([qmap_ptr] * k)),
                 (cv * k)(*am1s), (cv * k)(*am2s),
                 (ci * k)(*steps), (cll * k)(*ns),
-                b1, b2, 0.0, 0.0, eps, lr, wd, 1.0, 0,
+                b1, b2, 0.0, 0.0, eps, lr, wd, 1.0, 0, self.blocksize,
             )
         return loss
 

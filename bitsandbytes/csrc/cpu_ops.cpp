@@ -3404,7 +3404,7 @@ static inline unsigned char opt4_quant(float x) {
     return (unsigned char)c;
 }
 
-template <typename T>
+template <typename T, int BS>
 static void optimizer_4bit_blockwise_scalar(
     const OptParams& P, const void* g, void* p, unsigned char* state1, unsigned char* state2,
     const float* qmap1, const float* qmap2, float* absmax1, float* absmax2, long long n
@@ -3413,16 +3413,16 @@ static void optimizer_4bit_blockwise_scalar(
     const bool ademamix = P.optimizer_id == bnb_cpu_opt_ademamix;
     const unsigned char zc1 = 8;   // +1/15，见上面的取舍说明
     const unsigned char zc2 = 8;
-    const long long blocks = (n + kOptBlockSize - 1) / kOptBlockSize;
+    const long long blocks = (n + BS - 1) / BS;
     const long long half = (n + 1) >> 1;   // ademamix 第三个状态的字节数
 
     BNB_OMP_PARALLEL_FOR
     for (long long b = 0; b < blocks; ++b) {
         // 必须声明在循环体内：放函数作用域会被所有 OpenMP 线程共享，
         // 并发块互相践踏各自的暂存状态（数据竞态）。同 :2760 那条教训。
-        float s1buf[kOptBlockSize], s2buf[kOptBlockSize], s3buf[kOptBlockSize];
-        const long long begin = b * kOptBlockSize;
-        const long long end = std::min(n, begin + kOptBlockSize);
+        float s1buf[BS], s2buf[BS], s3buf[BS];
+        const long long begin = b * BS;
+        const long long end = std::min(n, begin + BS);
         const int cnt = (int)(end - begin);
         const float am1 = absmax1[b];
         const float am2 = one_state ? 0.0f : absmax2[b];
@@ -3434,7 +3434,7 @@ static void optimizer_4bit_blockwise_scalar(
         // store-to-load forwarding 停顿，而且彻底阻断向量化：实测比 8-bit 版
         // 慢 4.6 倍（7.385 ms vs 1.591 ms，1M 参数）。改成一次读字节、拆两个码、
         // 算完再打包写一次之后，每个字节只碰一次。
-        // 前提：块起点与块大小都是偶数（kOptBlockSize = 256 ✓，begin = b*256 ✓）
+        // 前提：块起点与块大小都是偶数（BS = 256 ✓，begin = b*256 ✓）
         // ⇒ 每个块内 i 的奇偶是固定的，且 j 为偶数时 i 必为偶数 ✓
         int j = 0;
         for (; j + 1 < cnt; j += 2) {
@@ -3478,7 +3478,7 @@ static void optimizer_4bit_blockwise_scalar(
             n3 = std::fmax(n3, std::fmax(std::isnan(ra.s3) ? 0.0f : std::fabs(ra.s3),
                                          std::isnan(rb.s3) ? 0.0f : std::fabs(rb.s3)));
         }
-        for (; j < cnt; ++j) {   // 奇数长度块的尾巴（kOptBlockSize 是偶数，正常走不到）
+        for (; j < cnt; ++j) {   // 奇数长度块的尾巴（BS 是偶数，正常走不到）
             const long long i = begin + j;
             const float g_raw = opt_load<T>(g, i);
             const float p_val = opt_load<T>(p, i);
@@ -3554,14 +3554,14 @@ static void optimizer_4bit_blockwise_scalar(
 // 于是 test_optimizer_4bit_cpu.py 的"逐码一致"判据自动成为它的回归测试。
 // 取整一致性：_mm256_cvtps_epi32 与 std::lrintf 在默认舍入模式下都是
 // "最近、遇半取偶"；numpy 的 np.rint 也是 ⇒ 三者一致 ✓
-template <typename T>
+template <typename T, int BS>
 static void optimizer_4bit_blockwise_avx2(
     const OptParams& P, const void* g, void* p, unsigned char* state1, unsigned char* state2,
     const float* qmap1, const float* qmap2, float* absmax1, float* absmax2, long long n
 ) {
     const bool ademamix = P.optimizer_id == bnb_cpu_opt_ademamix;
     const unsigned char zc1 = 8;
-    const long long blocks = (n + kOptBlockSize - 1) / kOptBlockSize;
+    const long long blocks = (n + BS - 1) / BS;
     const long long half = (n + 1) >> 1;
     const __m256 vlev = _mm256_set1_ps(kOpt4InvLevels);
     const __m256 vone = _mm256_set1_ps(1.0f);
@@ -3581,9 +3581,9 @@ static void optimizer_4bit_blockwise_avx2(
 
     BNB_OMP_PARALLEL_FOR
     for (long long b = 0; b < blocks; ++b) {
-        float s1buf[kOptBlockSize], s2buf[kOptBlockSize], s3buf[kOptBlockSize];
-        const long long begin = b * kOptBlockSize;
-        const long long end = std::min(n, begin + kOptBlockSize);
+        float s1buf[BS], s2buf[BS], s3buf[BS];
+        const long long begin = b * BS;
+        const long long end = std::min(n, begin + BS);
         const int cnt = (int)(end - begin);
         const float am1 = absmax1[b];
         const float am2 = absmax2[b];
@@ -3785,7 +3785,7 @@ static void optimizer_4bit_blockwise_avx2(
 //   momentum / lion / rmsprop / adagrad  (state2 == nullptr)
 // Same nibble layout / 16-level code table as the 2-state kernel above.
 // ---------------------------------------------------------------------
-template <typename T>
+template <typename T, int BS>
 static void optimizer_4bit_blockwise_avx2_one(
     const OptParams& P, const void* g, void* p, unsigned char* state1,
     const float* qmap1, float* absmax1, long long n
@@ -3797,7 +3797,7 @@ static void optimizer_4bit_blockwise_avx2_one(
     const bool is_adagrad = oid == bnb_cpu_opt_adagrad;
     const bool use_wd = P.weight_decay > 0.0f && !is_lion;
     const bool skip = P.skip_zeros;
-    const long long blocks = (n + kOptBlockSize - 1) / kOptBlockSize;
+    const long long blocks = (n + BS - 1) / BS;
 
     const __m256 vlev = _mm256_set1_ps(kOpt4InvLevels);
     const __m256 vone = _mm256_set1_ps(1.0f);
@@ -3821,9 +3821,9 @@ static void optimizer_4bit_blockwise_avx2_one(
 
     BNB_OMP_PARALLEL_FOR
     for (long long b = 0; b < blocks; ++b) {
-        float s1buf[kOptBlockSize];
-        const long long begin = b * kOptBlockSize;
-        const long long end = std::min(n, begin + kOptBlockSize);
+        float s1buf[BS];
+        const long long begin = b * BS;
+        const long long end = std::min(n, begin + BS);
         const int cnt = (int)(end - begin);
         const float am1 = absmax1[b];
         const __m256 vam1 = _mm256_set1_ps(am1);
@@ -3956,11 +3956,53 @@ static void optimizer_4bit_blockwise_avx2_one(
 // suiseiko Happy birthday 2026,11,13
 //   （原句来自 _bnb_cpu_snapshot_0922 的旧快照；那份不含 4-bit 优化器，
 //     所以抄到这里——才是真正参与编译、且真在跑 4-bit 的文件。）
+#if BNB_AVX2_CODE && (defined(__AVX2__) || (defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))))
+template <typename T, int BS>
+static inline void bnb_opt4_bs_call(
+    const OptParams& P, const void* g, void* p, unsigned char* state1, unsigned char* state2,
+    const float* qmap1, const float* qmap2, float* absmax1, float* absmax2, long long n, bool use_avx2
+) {
+    if (use_avx2) {
+        if (state2 != nullptr)
+            optimizer_4bit_blockwise_avx2<T, BS>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+        else
+            optimizer_4bit_blockwise_avx2_one<T, BS>(P, g, p, state1, qmap1, absmax1, n);
+    } else {
+        optimizer_4bit_blockwise_scalar<T, BS>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+    }
+}
+#else
+template <typename T, int BS>
+static inline void bnb_opt4_bs_call(
+    const OptParams& P, const void* g, void* p, unsigned char* state1, unsigned char* state2,
+    const float* qmap1, const float* qmap2, float* absmax1, float* absmax2, long long n, bool use_avx2
+) {
+    (void)use_avx2;
+    optimizer_4bit_blockwise_scalar<T, BS>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+}
+#endif
+
+template <typename T>
+static inline void bnb_opt4_dispatch_bs(
+    const OptParams& P, const void* g, void* p, unsigned char* state1, unsigned char* state2,
+    const float* qmap1, const float* qmap2, float* absmax1, float* absmax2, long long n,
+    int blocksize, bool use_avx2
+) {
+    switch (blocksize) {
+    case 64: bnb_opt4_bs_call<T, 64>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, use_avx2); break;
+    case 128: bnb_opt4_bs_call<T, 128>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, use_avx2); break;
+    case 256: bnb_opt4_bs_call<T, 256>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, use_avx2); break;
+    case 512: bnb_opt4_bs_call<T, 512>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, use_avx2); break;
+    case 1024: bnb_opt4_bs_call<T, 1024>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, use_avx2); break;
+    default: break;
+    }
+}
+
 void optimizer_update_4bit_blockwise_cpu(
     int optimizer_id, void* g, void* p, unsigned char* state1, unsigned char* state2, float beta1,
     float beta2, float beta3, float alpha, float eps, int step, float lr, const float* qmap1,
     const float* qmap2, float* absmax1, float* absmax2, float weight_decay, float gnorm_scale,
-    bool skip_zeros, long long n, int dtype
+    bool skip_zeros, long long n, int dtype, int blocksize
 ) {
     if (n <= 0 || g == nullptr || p == nullptr || state1 == nullptr || qmap1 == nullptr ||
         absmax1 == nullptr)
@@ -3991,37 +4033,13 @@ void optimizer_update_4bit_blockwise_cpu(
 
     switch (dtype) {
     case 0:
-#if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-        if (use_avx2) {
-            if (state2 != nullptr)
-                optimizer_4bit_blockwise_avx2<float>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
-            else
-                optimizer_4bit_blockwise_avx2_one<float>(P, g, p, state1, qmap1, absmax1, n);
-        } else
-#endif
-            optimizer_4bit_blockwise_scalar<float>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+        bnb_opt4_dispatch_bs<float>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, blocksize, use_avx2);
         break;
     case 1:
-#if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-        if (use_avx2) {
-            if (state2 != nullptr)
-                optimizer_4bit_blockwise_avx2<bf16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
-            else
-                optimizer_4bit_blockwise_avx2_one<bf16_t>(P, g, p, state1, qmap1, absmax1, n);
-        } else
-#endif
-            optimizer_4bit_blockwise_scalar<bf16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+        bnb_opt4_dispatch_bs<bf16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, blocksize, use_avx2);
         break;
     case 2:
-#if BNB_AVX2_CODE && (defined(__AVX2__) || defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)))
-        if (use_avx2) {
-            if (state2 != nullptr)
-                optimizer_4bit_blockwise_avx2<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
-            else
-                optimizer_4bit_blockwise_avx2_one<fp16_t>(P, g, p, state1, qmap1, absmax1, n);
-        } else
-#endif
-            optimizer_4bit_blockwise_scalar<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n);
+        bnb_opt4_dispatch_bs<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, blocksize, use_avx2);
         break;
     default:
         break;

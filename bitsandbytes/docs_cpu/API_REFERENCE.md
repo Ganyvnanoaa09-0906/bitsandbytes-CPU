@@ -293,6 +293,11 @@ fp32 状态）。独立的 `AdamW4bit` 类不变。
 R5 上 1000×1024 参数每步：15.0 ms → 去掉每参数 `ctypes.cast` 后 9.7 ms → foreach **7.0 ms**。
 混合 dtype 或 < 8 个参数仍走逐参数路径（结果逐位一致）。
 
+**`blocksize 可配：64 / 128 / 256 / 512 / 1024`** —— `AdamW4bit(..., blocksize=bs)`（4-bit 内核按它模板化）。
+块越大 state 越省，块越小量化越准：state 在 64 时 1.125 B/param、256 时 1.031、1024 时 1.008；
+20 步对 fp32 AdamW 的 relL2：9.6e-3（64）… 1.31e-2（1024）。默认仍是 256；统一
+`optim_bits=4` 类仍用 256。
+
 **`traps`** -- the failure modes seen while building this, each one silent at first
 
 ```python
