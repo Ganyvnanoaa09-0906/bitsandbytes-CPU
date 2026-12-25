@@ -546,3 +546,26 @@ diffusers `AutoencoderKLWan.post_quant_conv` 一直保持**随机初始化**；
 **超分**：把修后的 NF4 20 步 9 帧 256→1024（RealESRGAN anime 6B，6 块）—— **9 帧共 47.8s**（~5 s/帧），
 输出 1024×1024，`...\wan21_official_nf4_20step_9f\sr1024\`（frame_*_1024.png + anim_1024.gif）。
 anime 6B 口味偏插画（轮廓锐、细节被美化）；要写实可以用 x4plus 23 块，但 256→ 会炸（见 §5.2）。
+
+---
+
+## 9. Wan2.1 LoRA-on-4bit-base CPU smoke（2026-12-25）
+
+**配置**：lean load fp32 Wan transformer（meta + `assign=True`）→ 300 个 Linear 换成
+`bnb.nn.Linear4bit(nf4, compress_statistics=True, compute_dtype=float32)`（`condition_embedder` /
+`proj_out` 不换）→ PEFT LoRA r=4 / alpha=8 / dropout 0，`target_modules=[to_q, to_k, to_v, to_out.0]`
+→ `AdamW4bit(lr=1e-3)`。
+**trainable 2,949,120 params（480 tensors）**；输入 latent `(1,16,1,8,8)` + timestep 500 +
+`prompt_cat_hidden.pt`，target 是随机噪声（只测梯度通路，不是真实训练数据）。
+
+| | |
+|---|---|
+| 量化 | 300 Linear，17–20 s |
+| 每步 | 6.1–7.8 s |
+| RSS | ~7.18 GB |
+| loss（20 步）| 3.277 → 0.684 单调降 |
+
+脚本：`scripts/wan/wan_lora_smoke.py`（`STEPS=20 py -3.11 scripts/wan/wan_lora_smoke.py`，
+自动把本 worktree 的 `bitsandbytes` 插到 sys.path 最前，bnb dev17）。
+⚠️ 这是**梯度通路 smoke**（随机 target），不是“学到运动”；真数据训练（视频数据集 + 文本条件）还没做。
+细节：`bench_results/wan_lora_4bit_smoke.md`。
