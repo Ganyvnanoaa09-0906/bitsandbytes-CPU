@@ -103,6 +103,9 @@ def main():
 
     print("sampling done %.1fs; decoding..." % (time.time() - t0), flush=True)
     np.save(os.path.join(OUT, TAG + "_latent_pre_decode.npy"), x.float().numpy())
+    if os.environ.get("SKIP_DECODE", "0") == "1":
+        print("SKIP_DECODE=1 -> latent saved, exiting before VAE decode", flush=True)
+        return
     t1 = time.time()
     mean = vae.config.latents_mean if hasattr(vae.config, "latents_mean") else None
     lat = x * torch.tensor(vae.config.latents_std).view(1, 16, 1, 1, 1) + torch.tensor(vae.config.latents_mean).view(1, 16, 1, 1, 1)

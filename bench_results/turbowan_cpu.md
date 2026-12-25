@@ -29,3 +29,11 @@ sha256 `a067945b…c78149574` = hf tree 的 lfs oid（核过）。
 
 产物：`D:\work\_turbowan_out\`（`test_256_9f*`, `480p_9f*` 的 png/npy）。
 480p 81 帧的完整视频**没拿到**（decode 崩了）。下一步：分段/chunked VAE decode + 先存 latent。
+
+## 复测：81 帧 480p VAE decode 在**新进程**里能过
+
+`_wan_decode_test.py`：只 load VAE（不载 transformer）、随机 `(1,16,21,60,104)` latent →
+`vae.decode` **1357.0 s（22.6 min）**，输出 `(1,3,81,480,832)`，进程 WS 峰值 ~4.56GB，exit 0。
+⇒ 上次崩不是 decode 本身不行，而是采样完的进程里内存已被占掉；**采样与 decode 分开进程**即可。
+已在 `scripts/wan/turbowan_run.py` 加 `SKIP_DECODE=1`（存 `_latent_pre_decode.npy` 后直接退出），
+新增 `scripts/wan/wan_decode_latent.py` 从该 .npy 在全新进程解码。
