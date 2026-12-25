@@ -547,6 +547,12 @@ diffusers `AutoencoderKLWan.post_quant_conv` 一直保持**随机初始化**；
 输出 1024×1024，`...\wan21_official_nf4_20step_9f\sr1024\`（frame_*_1024.png + anim_1024.gif）。
 anime 6B 口味偏插画（轮廓锐、细节被美化）；要写实可以用 x4plus 23 块，但 256→ 会炸（见 §5.2）。
 
+**时长标定（修后 NF4, 256²，CFG 5）**：9 帧（latent T=3，768 token）~31 s/step（20 步 626.5 s 总）；
+17 帧（T=5，1280 token）**43.9 s/it**（2 步 141.6 s 总，`_wan_scale_probe.py`）。
+外推 5 秒=81 帧（T=21，5376 token，7× token）：~145 s/step 线性，叠上注意力 O(T²) 的平方项
+估计 **2–4 分钟/step → 20 步约 1–1.5 小时**（8 步 ~25–35 分钟）。
+480p 是 32760 token（再 6×）：单步小时级 → 20 步十几小时起，不实用。
+
 ---
 
 ## 9. Wan2.1 LoRA-on-4bit-base CPU smoke（2026-12-25）
