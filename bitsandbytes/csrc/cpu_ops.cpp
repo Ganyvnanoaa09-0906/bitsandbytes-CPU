@@ -2840,6 +2840,8 @@ static inline float opt_load(const void* base, long long i) {
         return static_cast<const T*>(base)[i];
     else if constexpr (std::is_same<T, bf16_t>::value)
         return bf16_to_float(static_cast<const T*>(base)[i].v);
+    else if constexpr (std::is_same<T, double>::value)
+        return static_cast<float>(static_cast<const T*>(base)[i]);
     else
         return fp16_to_float(static_cast<const T*>(base)[i].v);
 }
@@ -2850,6 +2852,8 @@ static inline void opt_store(void* base, long long i, float v) {
         static_cast<T*>(base)[i] = v;
     else if constexpr (std::is_same<T, bf16_t>::value)
         static_cast<T*>(base)[i] = float_to_bf16(v);
+    else if constexpr (std::is_same<T, double>::value)
+        static_cast<T*>(base)[i] = static_cast<double>(v);
     else
         static_cast<T*>(base)[i] = float_to_fp16(v);
 }
@@ -4053,6 +4057,9 @@ void optimizer_update_4bit_blockwise_cpu(
         break;
     case 2:
         bnb_opt4_dispatch_bs<fp16_t>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, blocksize, use_avx2);
+        break;
+    case 3:
+        bnb_opt4_dispatch_bs<double>(P, g, p, state1, state2, qmap1, qmap2, absmax1, absmax2, n, blocksize, use_avx2);
         break;
     default:
         break;

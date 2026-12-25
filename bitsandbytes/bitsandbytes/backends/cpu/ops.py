@@ -900,7 +900,7 @@ def _optimizer_update_4bit_blockwise_cpu(
             and (qmap2 is None or qmap2.is_contiguous())):
         raise ValueError("optimizer_update_4bit_blockwise: all tensors must be contiguous")
     n = p.numel()
-    dtype_id = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}[g.dtype]
+    dtype_id = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2, torch.float64: 3}[g.dtype]
     lib.coptimizer_update_4bit_blockwise_cpu(
         ct.c_int(oid),
         get_ptr(g),

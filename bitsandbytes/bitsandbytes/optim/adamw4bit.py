@@ -218,7 +218,7 @@ class AdamW4bit(torch.optim.Optimizer):
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    if p.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                    if p.dtype not in (torch.float32, torch.bfloat16, torch.float16, torch.float64):
                         raise TypeError("AdamW4bit supports fp32/bf16/fp16 params only; got %s" % p.dtype)
                     if p.grad.dtype != p.dtype:
                         raise TypeError("AdamW4bit: grad dtype %s != param dtype %s" % (p.grad.dtype, p.dtype))
@@ -259,6 +259,8 @@ class AdamW4bit(torch.optim.Optimizer):
                     dtype_id = 1
                 elif p.dtype is torch.float16:
                     dtype_id = 2
+                elif p.dtype is torch.float64:
+                    dtype_id = 3
                 else:
                     raise TypeError("AdamW4bit supports fp32/bf16/fp16 params only; got %s" % p.dtype)
                 if g.dtype != p.dtype:

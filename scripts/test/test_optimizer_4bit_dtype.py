@@ -68,16 +68,29 @@ def test_unified_equals_adamw4bit(dtype):
     print("[PASS] %s AdamW(optim_bits=4) == AdamW4bit" % dtype)
 
 
-def test_bad_dtype_rejected():
-    q = torch.nn.Parameter(torch.randn(4096).double())
-    o = AdamW4bit([q], lr=1e-2)
-    q.grad = torch.randn(4096).double()
-    try:
+def test_float64_params():
+    n = 8192
+    q64 = torch.nn.Parameter(torch.randn(n).double())
+    q32 = torch.nn.Parameter(q64.detach().float().clone())
+    o64 = AdamW4bit([q64], lr=1e-2, weight_decay=0.01)
+    o32 = AdamW4bit([q32], lr=1e-2, weight_decay=0.01)
+    g = torch.randn(n)
+    for _ in range(4):
+        q64.grad = g.double().clone()
+        q32.grad = g.clone()
+        o64.step()
+        o32.step()
+    assert torch.equal(q64.float(), q32)
+    for name, mk in (
+        ("AdamW", lambda p: bnb.optim.AdamW(p, lr=1e-2, optim_bits=4, min_8bit_size=1)),
+        ("Lion", lambda p: bnb.optim.Lion(p, lr=1e-2, optim_bits=4, min_8bit_size=1)),
+    ):
+        q = torch.nn.Parameter(torch.randn(n).double())
+        o = mk([q])
+        q.grad = torch.randn(n).double()
         o.step()
-    except TypeError:
-        print("[PASS] float64 params rejected with TypeError")
-        return
-    raise AssertionError("expected TypeError for float64")
+        assert torch.isfinite(q).all(), name
+    print("[PASS] float64 params accepted (AdamW4bit == float32 result; unified AdamW/Lion finite)")
 
 
 def test_other_families_half_dtype():
@@ -103,6 +116,6 @@ if __name__ == "__main__":
     for dt in (torch.bfloat16, torch.float16):
         test_native_vs_torch_fallback(dt)
         test_unified_equals_adamw4bit(dt)
-    test_bad_dtype_rejected()
+    test_float64_params()
     test_other_families_half_dtype()
     print("4-BIT DTYPE TESTS PASSED")

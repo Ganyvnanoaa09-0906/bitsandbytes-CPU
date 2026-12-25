@@ -558,7 +558,7 @@ def _(
         g.numel() == p.numel(),
         lambda: f"g and p must have the same number of elements, got {g.numel()} and {p.numel()}",
     )
-    compute_dtypes = [torch.float16, torch.bfloat16, torch.float32]
+    compute_dtypes = [torch.float16, torch.bfloat16, torch.float32, torch.float64]
 
     torch._check(
         g.dtype in compute_dtypes,
