@@ -44,3 +44,16 @@
   - 帧间 |Δ| base 5.96 / lora 6.12；整体 std 19.53 vs 19.99
 - 产物：`D:\work\_wan_lora_eval\{base,lora}\`（frame_*.png / anim.gif / frames.npy）。
 - ⇒ 30 步 lr1e-4 已有一点效果（非零），但量很小；更多步数 / held-out 评估待做。
+
+## 20 步采样对照（同 seed=1234，其余不变）
+
+| | base | lora |
+|---|---|---|
+| 耗时 | 626.5 s | 686.3 s |
+| 帧间 \|Δ\| | 6.19 | 6.09 |
+| 整体 std | 21.15 | 20.12 |
+
+- 全帧 MAE **4.48 / 255**（逐帧 5.53 → 4.12）。
+- 画面：20 步的 base 人像更清楚（五官/姿势更稳）；LoRA 版有可见变化，但差异不大。
+- 8 步 → 20 步：MAE 5.29 → 4.48（LoRA 与 base 的差距反而略小）。
+- 产物：`D:\work\_wan_lora_eval20\{base,lora}\`（frame_*.png / anim.gif / frames.npy）。
