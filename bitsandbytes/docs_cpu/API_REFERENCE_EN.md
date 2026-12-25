@@ -255,10 +255,11 @@ print(opt.state_bytes(), 'bytes for', p.numel(), 'params =',
 
 ```python
 # state1 / state2 : ceil(n/2) uint8, high nibble = even index
-# absmax1/absmax2 : one fp32 per 256 elements
-# 16 symmetric levels: code 0 is -1, code 15 is +1, step 2/15
-# exact zero is therefore not representable; an all-zero block writes
-# code 8 (+1/15), whose bias is absmax/15 == 0 because absmax is 0
+# absmax1/absmax2 : one fp32 per 256 elements (blocksize configurable: 64..1024)
+# state1 (m, signed): 16 symmetric levels, code 0 = -1, code 15 = +1, step 2/15
+#   an all-zero block writes code 8 (+1/15, bias 0 because absmax is 0)
+# state2 (v >= 0): the full 16-level UNSIGNED map, code c -> c * float32(1/15)
+#   (code 0 = zero; a nonzero block clamps to codes 1..15 so sqrt(v) is never 0)
 ```
 
 **`does it train as well as fp32`** -- it tracks fp32 rather than matching it: quantised state cannot reproduce an fp32 trajectory, and that is not the criterion

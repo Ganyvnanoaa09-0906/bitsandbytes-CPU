@@ -547,7 +547,7 @@ to the CPU, only M>=64 belongs to the iGPU.
 
 **Only the storage layer changes**: the 8-bit template already separates the AdamW math from the state
 storage, so the 4-bit version replaces the storage only (`state1/state2` at 4 bits per element plus one
-fp32 absmax per 256 elements). The code table is 16 symmetric levels, code 0 = -1, code 15 = +1.
+fp32 absmax per 256 elements). state1 (m) uses 16 symmetric levels (code 0 = -1, code 15 = +1); state2 (v >= 0) uses the full 16-level unsigned map (code c -> c*float32(1/15), code 0 = zero, nonzero blocks clamp to 1..15 so sqrt(v) never sees 0). The unsigned v map cut the 20-step relL2 vs fp32 AdamW from 1.14e-2 to 1.00e-2 at blocksize 256 (9.57e-3 -> 8.49e-3 at 64).
 
 **Two implementation details**: (1) packing must use `pshufb`, not saturating adds (`packus` saturates
 negative values away and the state codes go silently wrong); (2) rounding is call-free -- two library

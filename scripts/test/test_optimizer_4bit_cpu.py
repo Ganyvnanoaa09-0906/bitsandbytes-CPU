@@ -95,6 +95,16 @@ class Ref4bit:
     def dq(c):
         return c * (2.0 / 15.0) - 1.0
 
+    @staticmethod
+    def qu(x):
+        # unsigned 16-level map for the second moment v >= 0 (code 1..15 in a nonzero block)
+        c = np.rint(x * 15.0).astype(np.int64)
+        return np.clip(c, 1, 15)
+
+    @staticmethod
+    def dqu(c):
+        return np.float32(c) * np.float32(1.0 / 15.0)
+
     def get(self, s, i):
         b = s[i >> 1]
         return (b & 0x0F) if (i & 1) else (b >> 4)
@@ -117,7 +127,7 @@ class Ref4bit:
             am2 = float(self.v[b])
             for i in range(lo, hi):
                 m = self.dq(self.get(self.s1, i)) * am1 if am1 > 0 else 0.0
-                v = self.dq(self.get(self.s2, i)) * am2 if am2 > 0 else 0.0
+                v = self.dqu(self.get(self.s2, i)) * am2 if am2 > 0 else 0.0
                 gr = float(g[i])
                 m = B1 * m + (1.0 - B1) * gr
                 v = B2 * v + (1.0 - B2) * gr * gr
@@ -130,7 +140,7 @@ class Ref4bit:
             self.v[b] = float(np.max(blk_v)) if blk_v.size else 0.0
             for i in range(lo, hi):
                 self.set(self.s1, i, int(self.q(self.fm[i] / self.m[b])) if self.m[b] > 0 else 8)
-                self.set(self.s2, i, int(self.q(self.fv[i] / self.v[b])) if self.v[b] > 0 else 8)
+                self.set(self.s2, i, int(self.qu(self.fv[i] / self.v[b])) if self.v[b] > 0 else 0)
         return out
 
 
@@ -147,8 +157,10 @@ def main():
     am1 = np.zeros(nb, np.float32)
     am2 = np.zeros(nb, np.float32)
     qmap = np.zeros(256, np.float32)
+    qmap2 = np.zeros(256, np.float32)
     for i in range(256):
         qmap[i] = (i & 0x0F) * (2.0 / 15.0) - 1.0
+        qmap2[i] = np.float32(i & 0x0F) * np.float32(1.0 / 15.0)
     for step, g in enumerate(grads, start=1):
         fn(OPT_ADAM, g.ctypes.data, p.ctypes.data,
            st1.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
@@ -156,7 +168,7 @@ def main():
            ctypes.c_float(B1), ctypes.c_float(B2), ctypes.c_float(0.0),
            ctypes.c_float(0.0), ctypes.c_float(EPS),
            step, ctypes.c_float(LR),
-           ptr(qmap), ptr(qmap), ptr(am1), ptr(am2),
+           ptr(qmap), ptr(qmap2), ptr(am1), ptr(am2),
            ctypes.c_float(WD), ctypes.c_float(1.0), 0, N, 0)
 
     # --- numpy reference ---

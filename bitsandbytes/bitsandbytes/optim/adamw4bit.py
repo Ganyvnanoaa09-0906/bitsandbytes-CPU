@@ -104,6 +104,9 @@ def _qmap() -> torch.Tensor:
 
 _QMAP = _qmap()
 
+# second moment v >= 0 uses the full 16-level *unsigned* map: code c -> c * float32(1/15).
+_QMAP2 = (torch.arange(256, dtype=torch.float32) % 16) * torch.tensor(1.0 / 15.0, dtype=torch.float32)
+
 
 def _unpack4(state: torch.Tensor, n: int) -> torch.Tensor:
     """uint8 packed nibbles -> int codes (length n)."""
@@ -148,7 +151,7 @@ def _fallback_step(opt: "AdamW4bit", group: dict, p: torch.Tensor) -> None:
         gf = torch.cat([gf, torch.zeros(pad)])
         pf = torch.cat([pf, torch.zeros(pad)])
     s1 = _QMAP[_unpack4(st["state1"], n)].to(torch.float32)
-    s2 = _QMAP[_unpack4(st["state2"], n)].to(torch.float32)
+    s2 = _QMAP2[_unpack4(st["state2"], n)].to(torch.float32)
     am1 = st["absmax1"].repeat_interleave(BS)[:n]
     am2 = st["absmax2"].repeat_interleave(BS)[:n]
     if pad:
@@ -174,11 +177,11 @@ def _fallback_step(opt: "AdamW4bit", group: dict, p: torch.Tensor) -> None:
     inv1 = torch.where(n1 > 0, 1.0 / n1, torch.zeros_like(n1))
     inv2 = torch.where(n2 > 0, 1.0 / n2, torch.zeros_like(n2))
     code1 = torch.round((s1 * inv1[:, None] + 1.0) * 7.5).clamp(0, 15)
-    code2 = torch.round((s2 * inv2[:, None] + 1.0) * 7.5).clamp(0, 15)
+    code2 = torch.round(s2 * inv2[:, None] * 15.0).clamp(1, 15)
     zero1 = (n1 == 0)[:, None]
     zero2 = (n2 == 0)[:, None]
     code1 = torch.where(zero1, torch.full_like(code1, 8), code1)
-    code2 = torch.where(zero2, torch.full_like(code2, 8), code2)
+    code2 = torch.where(zero2, torch.full_like(code2, 0), code2)
     st["absmax1"] = n1.to(torch.float32)
     st["absmax2"] = n2.to(torch.float32)
     st["state1"] = _pack4(code1.reshape(-1).to(torch.uint8))
@@ -201,6 +204,7 @@ class AdamW4bit(torch.optim.Optimizer):
                                       weight_decay=weight_decay))
         self.blocksize = blocksize
         self._qmap = _QMAP.clone()
+        self._qmap2 = _QMAP2.clone()
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -226,6 +230,7 @@ class AdamW4bit(torch.optim.Optimizer):
             return loss
 
         qmap_ptr = self._qmap.data_ptr()
+        qmap2_ptr = self._qmap2.data_ptr()
         ci = ctypes.c_int
         cf = ctypes.c_float
         cv = ctypes.c_void_p
@@ -288,13 +293,13 @@ class AdamW4bit(torch.optim.Optimizer):
                     lib.coptimizer_update_4bit_blockwise_cpu_bs(
                         OPT_ADAM, gs[i], ps[i], s1s[i], s2s[i],
                         b1, b2, 0.0, 0.0, eps, steps[i], lr,
-                        qmap_ptr, qmap_ptr, am1s[i], am2s[i], wd, 1.0, 0, ns[i], dts[i], self.blocksize,
+                        qmap_ptr, qmap2_ptr, am1s[i], am2s[i], wd, 1.0, 0, ns[i], dts[i], self.blocksize,
                     )
                 continue
             lib.coptimizer_update_4bit_blockwise_multi_cpu(
                 k, OPT_ADAM, dts[0],
                 (cv * k)(*gs), (cv * k)(*ps), (cv * k)(*s1s), (cv * k)(*s2s),
-                (cv * k)(*([qmap_ptr] * k)), (cv * k)(*([qmap_ptr] * k)),
+                (cv * k)(*([qmap_ptr] * k)), (cv * k)(*([qmap2_ptr] * k)),
                 (cv * k)(*am1s), (cv * k)(*am2s),
                 (ci * k)(*steps), (cll * k)(*ns),
                 b1, b2, 0.0, 0.0, eps, lr, wd, 1.0, 0, self.blocksize,

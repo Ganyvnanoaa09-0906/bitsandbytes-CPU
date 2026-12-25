@@ -3404,6 +3404,15 @@ static inline unsigned char opt4_quant(float x) {
     return (unsigned char)c;
 }
 
+// Unsigned 16-level map for the second moment v >= 0: code = rint(x * 15); 0 is zero.
+static inline unsigned char opt4_quant_u(float x) {
+    if (!std::isfinite(x)) return 1;
+    int c = (int)std::lrintf(x * 15.0f);
+    if (c < 1) c = 1;   // nonzero block never stores 0: sqrt(v)=0 would divide by eps
+    if (c > 15) c = 15;
+    return (unsigned char)c;
+}
+
 template <typename T, int BS>
 static void optimizer_4bit_blockwise_scalar(
     const OptParams& P, const void* g, void* p, unsigned char* state1, unsigned char* state2,
@@ -3412,7 +3421,7 @@ static void optimizer_4bit_blockwise_scalar(
     const bool one_state = state2 == nullptr;
     const bool ademamix = P.optimizer_id == bnb_cpu_opt_ademamix;
     const unsigned char zc1 = 8;   // +1/15，见上面的取舍说明
-    const unsigned char zc2 = 8;
+    const unsigned char zc2 = 0;   // unsigned v map: zero is code 0
     const long long blocks = (n + BS - 1) / BS;
     const long long half = (n + 1) >> 1;   // ademamix 第三个状态的字节数
 
@@ -3513,8 +3522,8 @@ static void optimizer_4bit_blockwise_scalar(
             const unsigned char a2 = n1 > 0.0f ? opt4_quant(s1buf[j2 + 1] * inv1) : zc1;
             state1[i >> 1] = (unsigned char)((a1 << 4) | (a2 & 0x0F));
             if (!one_state) {
-                const unsigned char b1 = n2 > 0.0f ? opt4_quant(s2buf[j2] * inv2) : zc2;
-                const unsigned char b2 = n2 > 0.0f ? opt4_quant(s2buf[j2 + 1] * inv2) : zc2;
+                const unsigned char b1 = n2 > 0.0f ? opt4_quant_u(s2buf[j2] * inv2) : zc2;
+                const unsigned char b2 = n2 > 0.0f ? opt4_quant_u(s2buf[j2 + 1] * inv2) : zc2;
                 state2[i >> 1] = (unsigned char)((b1 << 4) | (b2 & 0x0F));
             }
             if (ademamix) {
@@ -3527,7 +3536,7 @@ static void optimizer_4bit_blockwise_scalar(
             const long long i = begin + j2;
             opt4_set(state1, i, n1 > 0.0f ? opt4_quant(s1buf[j2] * inv1) : zc1);
             if (!one_state)
-                opt4_set(state2, i, n2 > 0.0f ? opt4_quant(s2buf[j2] * inv2) : zc2);
+                opt4_set(state2, i, n2 > 0.0f ? opt4_quant_u(s2buf[j2] * inv2) : zc2);
             if (ademamix)
                 opt4_set(state1 + half, i, n3 > 0.0f ? opt4_quant(s3buf[j2] * inv3) : zc1);
         }
@@ -3561,11 +3570,14 @@ static void optimizer_4bit_blockwise_avx2(
 ) {
     const bool ademamix = P.optimizer_id == bnb_cpu_opt_ademamix;
     const unsigned char zc1 = 8;
+    const unsigned char zc2 = 0;
     const long long blocks = (n + BS - 1) / BS;
     const long long half = (n + 1) >> 1;
     const __m256 vlev = _mm256_set1_ps(kOpt4InvLevels);
     const __m256 vone = _mm256_set1_ps(1.0f);
     const __m256 two15 = _mm256_set1_ps(2.0f / 15.0f);
+    const __m256 v_inv15 = _mm256_set1_ps(1.0f / 15.0f);
+    const __m256 v15f = _mm256_set1_ps(15.0f);
     const __m256 vb1 = _mm256_set1_ps(P.beta1);
     const __m256 vb2 = _mm256_set1_ps(P.beta2);
     const __m256 vb3 = _mm256_set1_ps(P.beta3);
@@ -3622,8 +3634,8 @@ static void optimizer_4bit_blockwise_avx2(
             // 解量化：code*(2/15) - 1，再乘块 absmax
             __m256 m = _mm256_mul_ps(_mm256_sub_ps(
                 _mm256_mul_ps(_mm256_cvtepi32_ps(c1), two15), vone), vam1);
-            __m256 v = _mm256_mul_ps(_mm256_sub_ps(
-                _mm256_mul_ps(_mm256_cvtepi32_ps(c2), two15), vone), vam2);
+            __m256 v = _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_cvtepi32_ps(c2), v_inv15), vam2);   // unsigned v: code * (1/15)
             __m256 s3 = ademamix ? _mm256_mul_ps(_mm256_sub_ps(
                 _mm256_mul_ps(_mm256_cvtepi32_ps(c3), two15), vone), vam3) : _mm256_castsi256_ps(vzi);
             // 梯度与参数（fp32/bf16/fp16 统一走标量载入再打包）
@@ -3726,9 +3738,10 @@ static void optimizer_4bit_blockwise_avx2(
             __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_add_ps(
                 _mm256_mul_ps(_mm256_loadu_ps(s1buf + j2), vin1), vone), vlev));
             q1 = _mm256_min_epi32(_mm256_max_epi32(q1, vzi), v15);
-            __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_add_ps(
-                _mm256_mul_ps(_mm256_loadu_ps(s2buf + j2), vin2), vone), vlev));
+            __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(
+                _mm256_mul_ps(_mm256_loadu_ps(s2buf + j2), vin2), v15f));   // unsigned v: rint(x * 15)
             q2 = _mm256_min_epi32(_mm256_max_epi32(q2, vzi), v15);
+            if (n2 > 0.0f) q2 = _mm256_max_epi32(q2, _mm256_set1_epi32(1));   // no zero code in a nonzero block
             __m128i b1 = _mm_packus_epi16(
                 _mm_packus_epi32(_mm256_castsi256_si128(q1),
                                  _mm256_extracti128_si256(q1, 1)), _mm_setzero_si128());
@@ -3772,7 +3785,7 @@ static void optimizer_4bit_blockwise_avx2(
         for (; j2 < cnt; ++j2) {   // 尾巴：标量，同码
             const long long i = begin + j2;
             opt4_set(state1, i, n1 > 0.0f ? opt4_quant(s1buf[j2] * (n1 > 0.0f ? 1.0f / n1 : 0.0f)) : zc1);
-            opt4_set(state2, i, n2 > 0.0f ? opt4_quant(s2buf[j2] * (n2 > 0.0f ? 1.0f / n2 : 0.0f)) : zc1);
+            opt4_set(state2, i, n2 > 0.0f ? opt4_quant_u(s2buf[j2] * (n2 > 0.0f ? 1.0f / n2 : 0.0f)) : zc2);
             if (ademamix)
                 opt4_set(state1 + half, i, n3 > 0.0f ? opt4_quant(s3buf[j2] * (n3 > 0.0f ? 1.0f / n3 : 0.0f)) : zc1);
         }

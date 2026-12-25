@@ -5,7 +5,7 @@ from typing import Literal, Optional
 import torch
 
 import bitsandbytes.functional as F
-from bitsandbytes.optim.optimizer import Optimizer2State, _make_4bit_qmap
+from bitsandbytes.optim.optimizer import Optimizer2State, _make_4bit_qmap, _make_4bit_qmap_u
 
 
 class _ReferenceAdEMAMix(torch.optim.Optimizer):
@@ -168,7 +168,7 @@ class AdEMAMix(Optimizer2State):
             state["absmax2"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
             q4 = _make_4bit_qmap(p.device)
             state["qmap1"] = q4
-            state["qmap2"] = q4
+            state["qmap2"] = _make_4bit_qmap_u(p.device)
         elif dtype == torch.uint8:
             if "dynamic" not in self.name2qmap:
                 self.fill_qmap()

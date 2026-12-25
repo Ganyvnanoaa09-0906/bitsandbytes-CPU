@@ -23,6 +23,12 @@ def _make_4bit_qmap(device=None):
     return q * (2.0 / 15.0) - 1.0
 
 
+def _make_4bit_qmap_u(device=None):
+    """16-level unsigned linear map for the second moment (v >= 0) of the 4-bit optimizer."""
+    q = torch.arange(256, dtype=torch.float32, device=device) % 16
+    return q * torch.tensor(1.0 / 15.0, dtype=torch.float32, device=device)
+
+
 class MockArgs:
     def __init__(self, initial_data):
         for key in initial_data:
@@ -526,7 +532,7 @@ class Optimizer2State(Optimizer8bit):
             state["absmax1"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
             state["absmax2"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
             state["qmap1"] = q4
-            state["qmap2"] = q4
+            state["qmap2"] = _make_4bit_qmap_u(p.device)
         elif dtype == torch.uint8:
             if state["step"] == 0:
                 if "dynamic" not in self.name2qmap:
