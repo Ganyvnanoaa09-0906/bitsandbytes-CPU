@@ -130,7 +130,7 @@ REM  /DBNB_CPU_PORTABLE=1, which removes all AVX2/FMA code at compile time; the 
 REM  in bitsandbytes/_cpu_caps.py selects it only when the CPU lacks AVX2. Needs VS2017+.
 REM  Off by default: set BNB_BUILD_GENERIC=1.
 if /i "%BNB_BUILD_GENERIC%"=="1" (
-    echo [1c/2] compiling generic x86-64 variant (no AVX2/FMA) ...
+    echo [1c/2] compiling generic x86-64 variant, no AVX2/FMA ...
     cl /nologo /O2 /Ob2 /fp:fast /openmp:experimental %FAVOR% ^
        /std:c++17 /EHsc /utf-8 ^
        /DBNB_CPU_PORTABLE=1 /DNOMINMAX /DNDEBUG /DWIN32 /D_WINDOWS /I csrc /LD ^
