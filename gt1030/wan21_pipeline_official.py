@@ -23,8 +23,9 @@ import psutil
 import torch
 from PIL import Image
 
-sys.path.insert(0, r'D:\work\bitsandbytes-CPU')
-sys.path.insert(0, r'D:\work\bitsandbytes-CPU\gt1030')
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+sys.path.insert(0, _ROOT)
+sys.path.insert(0, _os.path.join(_ROOT, 'gt1030'))
 from scripts.wan import wan_vae_profile as VP
 from wan21_convert import load_wan_transformer
 from wan21_4bit import quantize_linears

@@ -506,3 +506,39 @@ python scripts/lib/video_e2e.py train --data D:\work\video_mvp\data\data_win_S12
 | `metrics_*.json`、`compare.json` | 对应 metrics.json 与汇总 |
 
 完整证据与复现：`D:\work\collab\shared\VIDEO_MOTION_DIAGNOSIS_2026-10-27.md`。
+
+---
+
+## 8. Wan2.1 语义/清晰度根因（2026-12-25 修复）：VAE 的 post_quant_conv 没加载
+
+**症状**：官方 WanPipeline 能跑通，但 256²×9 帧都是糊的色块（fp32 / NF4 都一样）。
+T5 已用官方 `ref_wan/wan/modules/t5.py` 流式复算验过（与 `prompt_cat_hidden.pt` 逐 token std 一致，
+maxdiff 0.0098 = bf16 舍入）；scheduler shift、CFG negative 也排除。最后拿
+官方 `WanVAE_.decode` 对同一个 latent 与 diffusers `AutoencoderKLWan` 解码器对照：
+
+| 对照 | maxdiff | rel | std (官方 vs diffusers) |
+|---|---|---|---|
+| 旧（漏 post_quant_conv） | 2.11 | **1.37** | 0.3809 vs 0.4075 |
+| 补上 | **0.28** | **0.0067** | 0.3809 vs 0.3806 |
+
+**根因**：`scripts/wan/wan_vae_decoder_map.py` 从没映射原权的 `conv2.{weight,bias}` →
+diffusers `AutoencoderKLWan.post_quant_conv` 一直保持**随机初始化**；
+而映射自检只比对 `decoder.*` 的键，这一对漏了也没报错。
+
+**修复（commit 7246fa5a）**：`conv2.* → post_quant_conv.*`；自检与 `load_decoder` 的 ref 都纳入
+`post_quant_conv.*`。
+
+**修复后重跑**（256²×9 帧，seed 1234，官方 WanPipeline，`prompt_cat_hidden.pt`）：
+
+| 后端 | 步数 | 总时间 | 结束 RSS | mean_std | 画面 |
+|---|---|---|---|---|---|
+| fp32 | 8 | 390.6 s | 8.0 GB | 0.1096 | 草地上的猫 ✅ |
+| NF4（300 Linear） | 8 | 398.6 s | 8.55 GB | 0.0945 | 草地上的猫 ✅ |
+| NF4 | 20 | 765.5 s | 6.76 GB | 0.0835 | 草地上的猫 ✅ |
+
+帧间 mean|Δ| 7.6–8.7（9 帧 gif 有运动）。
+⇒ **之前“4bit 质量不达生产 / 语义不对齐”的结论是 VAE 加载 bug 造成的**；修完 fp32 与 NF4
+都能出清晰、内容正确的猫。
+
+产物：`D:\work\_wan_afterfix_out\wan21_official_{fp32_8step,nf4_8step,nf4_20step}_9f\`（gif/png）。
+细节：`bench_results/wan21_vae_postquant_fix.md`。
