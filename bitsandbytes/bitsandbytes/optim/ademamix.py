@@ -5,7 +5,7 @@ from typing import Literal, Optional
 import torch
 
 import bitsandbytes.functional as F
-from bitsandbytes.optim.optimizer import Optimizer2State
+from bitsandbytes.optim.optimizer import Optimizer2State, _make_4bit_qmap
 
 
 class _ReferenceAdEMAMix(torch.optim.Optimizer):
@@ -145,7 +145,7 @@ class AdEMAMix(Optimizer2State):
 
         if config["optim_bits"] == 32:
             dtype = torch.float32
-        elif config["optim_bits"] == 8:
+        elif config["optim_bits"] in (8, 4):
             dtype = torch.uint8
         else:
             raise NotImplementedError(f"Amount of optimizer bits not supported: {config['optim_bits']}")
@@ -156,7 +156,20 @@ class AdEMAMix(Optimizer2State):
         state = self.state[p]
         state["step"] = 0
 
-        if dtype == torch.uint8:
+        if dtype == torch.uint8 and config["optim_bits"] == 4:
+            # 4-bit AdEMAMix: the slow EMA is packed right after the fast one in
+            # state1 (ceil(n/2) bytes each); absmax1 holds both absmax blocks.
+            n = p.numel()
+            blocks = (n + 255) // 256
+            half = (n + 1) // 2
+            state["state1"] = torch.zeros(2 * half, dtype=torch.uint8, device=p.device)
+            state["state2"] = torch.zeros(half, dtype=torch.uint8, device=p.device)
+            state["absmax1"] = torch.zeros(2 * blocks, dtype=torch.float32, device=p.device)
+            state["absmax2"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
+            q4 = _make_4bit_qmap(p.device)
+            state["qmap1"] = q4
+            state["qmap2"] = q4
+        elif dtype == torch.uint8:
             if "dynamic" not in self.name2qmap:
                 self.fill_qmap()
             self.name2qmap["dynamic"] = state["qmap1"] = self.name2qmap["dynamic"].to(p.device)
@@ -169,8 +182,9 @@ class AdEMAMix(Optimizer2State):
             state["absmax1"] = torch.zeros((2, blocks), dtype=torch.float32, device=p.device)
             state["absmax2"] = torch.zeros((blocks,), dtype=torch.float32, device=p.device)
 
-        state["state1"] = self._get_state_double_buffer(p, dtype=dtype)
-        state["state2"] = self.get_state_buffer(p, dtype=dtype)
+        if not (dtype == torch.uint8 and config["optim_bits"] == 4):
+            state["state1"] = self._get_state_double_buffer(p, dtype=dtype)
+            state["state2"] = self.get_state_buffer(p, dtype=dtype)
 
     @torch.no_grad()
     def update_step(self, group, p, gindex, pindex):
@@ -235,7 +249,7 @@ class AdEMAMix(Optimizer2State):
                 skip_zeros=config["skip_zeros"],
             )
         elif state["state1"].dtype == torch.uint8:
-            F.optimizer_update_8bit_blockwise(
+            (F.optimizer_update_4bit_blockwise if config["optim_bits"] == 4 else F.optimizer_update_8bit_blockwise)(
                 self.optimizer_name,
                 grad,
                 p,

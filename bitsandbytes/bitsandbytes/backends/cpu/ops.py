@@ -852,3 +852,78 @@ def _optimizer_update_8bit_blockwise_cpu(
 
 
 register_kernel("bitsandbytes::optimizer_update_8bit_blockwise", "cpu")(_optimizer_update_8bit_blockwise_cpu)
+
+_OPT4_IDS = {
+    "adam": 0, "lamb": 0, "momentum": 1, "lars": 1, "lion": 2,
+    "rmsprop": 3, "adagrad": 4, "ademamix": 5,
+}
+
+
+def _optimizer_update_4bit_blockwise_cpu(
+    optimizer_name: str,
+    g: torch.Tensor,
+    p: torch.Tensor,
+    state1: torch.Tensor,
+    state2: Optional[torch.Tensor],
+    beta1: float,
+    beta2: float,
+    beta3: float,
+    alpha: float,
+    eps: float,
+    step: int,
+    lr: float,
+    qmap1: torch.Tensor,
+    qmap2: Optional[torch.Tensor],
+    absmax1: torch.Tensor,
+    absmax2: Optional[torch.Tensor],
+    weight_decay: float,
+    gnorm_scale: float,
+    skip_zeros: bool = False,
+) -> None:
+    """4-bit blockwise optimizer step (CPU): calls coptimizer_update_4bit_blockwise_cpu.
+
+    State layout: state1/state2 are ceil(n/2) uint8 (high nibble = even index),
+    absmax1/absmax2 are ceil(n/256) fp32, qmap is the 16-level linear map.
+    ademamix packs the slow EMA at state1[ceil(n/2)..] with absmax1[blocks..].
+    """
+    oid = _OPT4_IDS.get(optimizer_name)
+    if oid is None:
+        raise ValueError(f"optimizer_update_4bit_blockwise: unsupported optimizer {optimizer_name!r}")
+    if isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
+        raise RuntimeError("optimizer_update_4bit_blockwise needs the native bitsandbytes CPU library")
+    if g.dtype != p.dtype:
+        raise ValueError(f"g.dtype ({g.dtype}) must equal p.dtype ({p.dtype})")
+    if not (g.is_contiguous() and p.is_contiguous() and state1.is_contiguous()
+            and absmax1.is_contiguous() and qmap1.is_contiguous()
+            and (state2 is None or state2.is_contiguous())
+            and (absmax2 is None or absmax2.is_contiguous())
+            and (qmap2 is None or qmap2.is_contiguous())):
+        raise ValueError("optimizer_update_4bit_blockwise: all tensors must be contiguous")
+    n = p.numel()
+    dtype_id = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}[g.dtype]
+    lib.coptimizer_update_4bit_blockwise_cpu(
+        ct.c_int(oid),
+        get_ptr(g),
+        get_ptr(p),
+        get_ptr(state1),
+        get_ptr(state2) if state2 is not None else ct.c_void_p(0),
+        ct.c_float(beta1),
+        ct.c_float(beta2),
+        ct.c_float(beta3),
+        ct.c_float(alpha),
+        ct.c_float(eps),
+        ct.c_int(step),
+        ct.c_float(lr),
+        get_ptr(qmap1),
+        get_ptr(qmap2) if qmap2 is not None else ct.c_void_p(0),
+        get_ptr(absmax1),
+        get_ptr(absmax2) if absmax2 is not None else ct.c_void_p(0),
+        ct.c_float(weight_decay),
+        ct.c_float(gnorm_scale),
+        ct.c_int(1 if skip_zeros else 0),
+        ct.c_longlong(n),
+        ct.c_int(dtype_id),
+    )
+
+
+register_kernel("bitsandbytes::optimizer_update_4bit_blockwise", "cpu")(_optimizer_update_4bit_blockwise_cpu)

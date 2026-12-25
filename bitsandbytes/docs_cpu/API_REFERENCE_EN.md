@@ -281,6 +281,14 @@ print(opt.state_bytes(), 'bytes for', p.numel(), 'params =',
 # older Windows wheels run the pure-torch fallback (dev9+ is native)
 ```
 
+**`optim_bits=4 now works for the whole optimizer family`** -- pass `optim_bits=4` to the
+unified classes (`Adam`, `AdamW`, `LAMB`, `Lion`, `RMSprop`, `Adagrad`, `LARS`, `SGD`
+with momentum, `AdEMAMix`) and their state is stored in the same 4-bit format the
+`AdamW4bit` class uses (1.031 B/param). The family is mapped to the existing 4-bit C
+kernel ids; `AdamW(optim_bits=4)` is bit-identical to `AdamW4bit`. `min_8bit_size`
+still applies (params below it keep fp32 state). The standalone `AdamW4bit` class is
+unchanged.
+
 **`traps`** -- the failure modes seen while building this, each one silent at first
 
 ```python

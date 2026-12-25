@@ -17,6 +17,12 @@ from bitsandbytes.utils import sync_gpu
 logger = logging.getLogger(__name__)
 
 
+def _make_4bit_qmap(device=None):
+    """16-level symmetric linear quantisation map for the 4-bit optimizer kernels."""
+    q = torch.arange(256, dtype=torch.float32, device=device) % 16
+    return q * (2.0 / 15.0) - 1.0
+
+
 class MockArgs:
     def __init__(self, initial_data):
         for key in initial_data:
@@ -151,7 +157,7 @@ class Optimizer8bit(torch.optim.Optimizer):
             "unorm_vec",
         }
 
-        if optim_bits == 8:
+        if optim_bits in (8, 4):
             self.fill_qmap()
 
     def fill_qmap(self):
@@ -494,7 +500,7 @@ class Optimizer2State(Optimizer8bit):
 
         if config["optim_bits"] == 32:
             dtype = torch.float32
-        elif config["optim_bits"] == 8:
+        elif config["optim_bits"] in (8, 4):
             dtype = torch.uint8
         else:
             raise NotImplementedError(f"Amount of optimizer bits not supported: {config['optim_bits']}")
@@ -508,6 +514,19 @@ class Optimizer2State(Optimizer8bit):
         if dtype == torch.float32:
             state["state1"] = self.get_state_buffer(p, dtype=torch.float32)
             state["state2"] = self.get_state_buffer(p, dtype=torch.float32)
+        elif config["optim_bits"] == 4:
+            # 4-bit blockwise: half the bytes of the 8-bit state, a 16-level
+            # linear qmap and one fp32 absmax per 256 elements.
+            n = p.numel()
+            blocks = (n + 255) // 256
+            half = (n + 1) // 2
+            q4 = _make_4bit_qmap(p.device)
+            state["state1"] = torch.zeros(half, dtype=torch.uint8, device=p.device)
+            state["state2"] = torch.zeros(half, dtype=torch.uint8, device=p.device)
+            state["absmax1"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
+            state["absmax2"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
+            state["qmap1"] = q4
+            state["qmap2"] = q4
         elif dtype == torch.uint8:
             if state["step"] == 0:
                 if "dynamic" not in self.name2qmap:
@@ -567,7 +586,7 @@ class Optimizer2State(Optimizer8bit):
             )
 
         elif state["state1"].dtype == torch.uint8:
-            F.optimizer_update_8bit_blockwise(
+            (F.optimizer_update_4bit_blockwise if config["optim_bits"] == 4 else F.optimizer_update_8bit_blockwise)(
                 self.optimizer_name,
                 grad,
                 p,
@@ -666,7 +685,7 @@ class Optimizer1State(Optimizer8bit):
 
         if config["optim_bits"] == 32:
             dtype = torch.float32
-        elif config["optim_bits"] == 8:
+        elif config["optim_bits"] in (8, 4):
             dtype = torch.uint8
         else:
             raise NotImplementedError(f"Amount of optimizer bits not supported: {config['optim_bits']}")
@@ -679,6 +698,13 @@ class Optimizer1State(Optimizer8bit):
 
         if dtype == torch.float32:
             state["state1"] = self.get_state_buffer(p, dtype=torch.float32)
+        elif config["optim_bits"] == 4:
+            n = p.numel()
+            blocks = (n + 255) // 256
+            half = (n + 1) // 2
+            state["state1"] = torch.zeros(half, dtype=torch.uint8, device=p.device)
+            state["absmax1"] = torch.zeros(blocks, dtype=torch.float32, device=p.device)
+            state["qmap1"] = _make_4bit_qmap(p.device)
         elif dtype == torch.uint8:
             if state["step"] == 0:
                 if "dynamic" not in self.name2qmap:
@@ -733,7 +759,7 @@ class Optimizer1State(Optimizer8bit):
             )
 
         elif state["state1"].dtype == torch.uint8:
-            F.optimizer_update_8bit_blockwise(
+            (F.optimizer_update_4bit_blockwise if config["optim_bits"] == 4 else F.optimizer_update_8bit_blockwise)(
                 self.optimizer_name,
                 grad,
                 p,

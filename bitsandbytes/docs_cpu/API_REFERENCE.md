@@ -282,6 +282,12 @@ print(opt.state_bytes(), 'bytes for', p.numel(), 'params =',
 # older Windows wheels run the pure-torch fallback (dev9+ is native)
 ```
 
+**`optim_bits=4 现在全家族可用`** —— 给统一类（`Adam`、`AdamW`、`LAMB`、`Lion`、`RMSprop`、
+`Adagrad`、`LARS`、带 momentum 的 `SGD`、`AdEMAMix`）传 `optim_bits=4`，状态就用和
+`AdamW4bit` 同一套 4-bit 布局（1.031 B/param）。各家族映射到已有的 4-bit C 内核 id；
+`AdamW(optim_bits=4)` 与 `AdamW4bit` 逐位一致。`min_8bit_size` 仍生效（小于它的参数保留
+fp32 状态）。独立的 `AdamW4bit` 类不变。
+
 **`traps`** -- the failure modes seen while building this, each one silent at first
 
 ```python
