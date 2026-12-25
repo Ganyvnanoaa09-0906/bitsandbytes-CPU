@@ -37,3 +37,14 @@ sha256 `a067945b…c78149574` = hf tree 的 lfs oid（核过）。
 ⇒ 上次崩不是 decode 本身不行，而是采样完的进程里内存已被占掉；**采样与 decode 分开进程**即可。
 已在 `scripts/wan/turbowan_run.py` 加 `SKIP_DECODE=1`（存 `_latent_pre_decode.npy` 后直接退出），
 新增 `scripts/wan/wan_decode_latent.py` 从该 .npy 在全新进程解码。
+
+## 480p × 81 帧（5 秒）最终跑通
+
+- 采样（`SKIP_DECODE=1` 的 TurboWan 4 步）：**4847 s = 80.8 min**（四步 1215/1214/1209/1209 s）；
+  latent 存 `D:\work\_turbowan_out\480p_81f_latent_pre_decode.npy`（8.4 MB）
+- 新鲜进程 VAE decode：**1352.9 s = 22.5 min** → `(1,3,81,480,832)`
+- **总计 ~6224 s = 1 h 44 min**；输出 `(81,480,832,3)` uint8
+- 画面：绿裙白发 coser 坐在床上，抬手 → 放下（内容对题，动作连贯）；
+  帧间 mean|Δ| **5.20**，首尾差 **32.3**
+- 产物：`D:\work\_turbowan_out\480p_81f_frames.npy`（97 MB）、`_f000/_f040/_f080.png`、
+  `480p_81f_anim.gif`（18.7 MB）

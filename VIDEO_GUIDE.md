@@ -615,3 +615,17 @@ anime 6B 口味偏插画（轮廓锐、细节被美化）；要写实可以用 x
 全帧 MAE **4.48 / 255**（逐帧 5.53→4.12）；帧间 |Δ| base 6.19 / lora 6.09；
 std 21.15 vs 20.12。20 步的 base 人像更清楚（五官/姿势更稳），LoRA 版仍可见但**差异不大**
 （MAE 还比 8 步的 5.29 略小）。产物：`D:\work\_wan_lora_eval20\{base,lora}\`。
+
+---
+
+## 10. TurboWan2.1-T2V-1.3B-480P（rCM 4步）CPU 实测（2026-12-26）
+
+- 权重 `TurboDiffusion/TurboWan2.1-T2V-1.3B-480P`（hf-mirror，2.84GB bf16）。
+  825 张键映到 diffusers Wan；60 张 SLA `attn_op.local_attn.proj_l.*` 丢弃（original attention）。
+  照旧 NF4；采样器 = 官方 rCM 公式（σmax=80，t=[.9877,.9338,.8529,.609,0]，**无 CFG**）。
+- **256²×9帧×4步 = 105.3 s**；**480p(832×480)×9帧×4步 = 443.4 s**；
+  **480p×81帧(5s)×4步 = 采样 4847 s (80.8 min) + 新鲜进程 VAE decode 1352.9 s (22.5 min) = 1h44m**
+  （同一进程 decode 会 0xC0000005；分开进程就行：`SKIP_DECODE=1` → `wan_decode_latent.py`）。
+- 480p 5s 成品：绿裙白发 coser 坐床上抬手→放下，帧间 mean|Δ| 5.20。
+  产物 `D:\work\_turbowan_out\480p_81f_*`。脚本 `scripts/wan/turbowan_run.py` +
+  `scripts/wan/wan_decode_latent.py`；细节 `bench_results/turbowan_cpu.md`。
