@@ -25,6 +25,7 @@ TXT = os.environ.get("WAN_TXT", r"D:\work\_wan_caption_hidden.pt")
 STEPS = int(os.environ.get("STEPS", "30"))
 RANK = int(os.environ.get("RANK", "4"))
 LR = float(os.environ.get("LR", "1e-4"))
+SAVE = os.environ.get("WAN_ADAPTER_OUT", r"D:\work\_wan_lora_adapter")
 
 t0 = time.time()
 latents = torch.load(LAT, map_location="cpu").float()
@@ -69,6 +70,10 @@ for step in range(1, STEPS + 1):
     if step <= 3 or step % 5 == 0 or step == STEPS:
         print("step %d clip %d sigma %.3f loss %.5f gradnorm %.3f time %.1fs rss %.2fGB" % (
             step, i, float(sigma), losses[-1], gn, dt, rss()), flush=True)
+
+os.makedirs(SAVE, exist_ok=True)
+model.save_pretrained(SAVE)
+print("saved adapter -> %s" % SAVE, flush=True)
 
 print("RESULT " + json.dumps(dict(kind="wan_lora_4bit_real_smoke", steps=STEPS, rank=RANK,
                                   lr=LR, linears=n, trainable=sum(p.numel() for p in trainable),

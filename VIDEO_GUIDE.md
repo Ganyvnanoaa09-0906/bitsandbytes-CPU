@@ -583,3 +583,18 @@ anime 6B 口味偏插画（轮廓锐、细节被美化）；要写实可以用 x
   （每步 clip+σ 不同，单步噪声大：min 0.207 / max 1.255）。
 
 脚本：`scripts/wan/wan_lora_real_train.py`。还没做：带 LoRA 的采样质量对照 / held-out 评估。
+
+### 9.2 LoRA 采样对照（2026-12-25）
+
+- 30 步 lr=1e-4 训练后的 adapter 存 `D:\work\_wan_lora_adapter`（11.85 MB，`adapter_model.safetensors` + config）。
+- 评测：NF4 量化基座 + PeftModel.from_pretrained；**同 seed=1234、256²×9 帧、8 步、CFG 5**；
+  prompt 用 dataset 第 0 条 caption 的 T5 hidden（`_wan_caption_hidden.pt[0]`），
+  negative = `prompt_empty_hidden.pt`。
+  - base：`model.disable_adapter()` → 257.4 s
+  - lora：adapter 开 → 291.2 s
+- 结果：两张都是白髮绿裙的 elf 女性（caption 对题），LoRA 版有**可见但小**的变化。
+  - **全帧 MAE 5.29 / 255**（每帧 6.23→4.47 递减）
+  - 帧间 |Δ|：base 5.96 / lora 6.12（都还有运动）；整体 std 19.53 vs 19.99
+
+脚本：`scripts/wan/wan_lora_eval.py`。⇒ 30 步确实学进去一点了（不是零效果），但量很小；
+真要看“学过什么”得更多步数/held-out（还没做）。

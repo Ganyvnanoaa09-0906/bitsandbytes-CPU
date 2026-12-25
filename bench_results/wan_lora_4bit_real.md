@@ -30,3 +30,17 @@
 
 - 带 LoRA 的采样质量对照（修后的 Wan pipeline + 训练过的 adapter 生成看看有什么变化）。
 - held-out 评估 / 多 epoch / lr 调参。
+
+## LoRA 采样对照（30 步 adapter）
+
+- adapter：`D:\work\_wan_lora_adapter`（11.85 MB，`adapter_model.safetensors`）。
+- 评测脚本 `scripts/wan/wan_lora_eval.py`：NF4 量化基座 + `PeftModel.from_pretrained`；
+  seed=1234、256²×9 帧、8 步、CFG 5；prompt = `_wan_caption_hidden.pt[0]`（dataset caption #0），
+  negative = `prompt_empty_hidden.pt`。
+- 对照方式：同一 seed 下 `model.disable_adapter()`（base）vs adapter 开（lora）。
+  耗时：base 257.4 s / lora 291.2 s。
+- 结果：两张都是白髮绿裙 elf 女性；LoRA 版可见但小变化：
+  - 全帧 MAE **5.29 / 255**（每帧 6.23→4.47）
+  - 帧间 |Δ| base 5.96 / lora 6.12；整体 std 19.53 vs 19.99
+- 产物：`D:\work\_wan_lora_eval\{base,lora}\`（frame_*.png / anim.gif / frames.npy）。
+- ⇒ 30 步 lr1e-4 已有一点效果（非零），但量很小；更多步数 / held-out 评估待做。
