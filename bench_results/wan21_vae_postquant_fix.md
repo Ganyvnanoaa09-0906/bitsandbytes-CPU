@@ -51,3 +51,9 @@ latent `(1,16,3,16,16)` → 输出 `(1,3,9,128,128)`；diffusers 侧先做 pipel
 - 若空闲内存 < ~10 GB，原 `load_wan_transformer`（model + load_file 双份 5.68GB）会 0xC0000005；
   本轮临时用 `torch.device("meta")` 建 model + `load_state_dict(assign=True)` + 重建两个 meta rope buffer
   的 lean loader 绕过（`D:\work\_wan_afterfix_lean.py`，未进 repo）。
+
+## 超分到 1024p
+
+修后的 NF4 20 步 9 帧（256²）用 RealESRGAN anime 6B（6 块）4× 放大：**9 帧共 47.8 s**（~5 s/帧），
+输出 1024×1024，`D:\work\_wan_afterfix_out\wan21_official_nf4_20step_9f\sr1024\`
+（frame_*_1024.png + anim_1024.gif）。anime 6B 偏插画风；写实的 x4plus 23 块在 256 输入会段错误（见 VIDEO_GUIDE §5.2）。

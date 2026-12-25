@@ -542,3 +542,7 @@ diffusers `AutoencoderKLWan.post_quant_conv` 一直保持**随机初始化**；
 
 产物：`D:\work\_wan_afterfix_out\wan21_official_{fp32_8step,nf4_8step,nf4_20step}_9f\`（gif/png）。
 细节：`bench_results/wan21_vae_postquant_fix.md`。
+
+**超分**：把修后的 NF4 20 步 9 帧 256→1024（RealESRGAN anime 6B，6 块）—— **9 帧共 47.8s**（~5 s/帧），
+输出 1024×1024，`...\wan21_official_nf4_20step_9f\sr1024\`（frame_*_1024.png + anim_1024.gif）。
+anime 6B 口味偏插画（轮廓锐、细节被美化）；要写实可以用 x4plus 23 块，但 256→ 会炸（见 §5.2）。
