@@ -39,7 +39,8 @@ def load_decoder():
         if nk is not None:
             new[nk] = v
     model = AutoencoderKLWan()
-    ref = {k: v for k, v in model.state_dict().items() if k.startswith('decoder.')}
+    ref = {k: v for k, v in model.state_dict().items()
+           if k.startswith('decoder.') or k.startswith('post_quant_conv.')}
     assert all(k in ref and tuple(ref[k].shape) == tuple(new[k].shape) for k in new), 'key/shape mismatch'
     model.load_state_dict(new, strict=False)
     model.eval()

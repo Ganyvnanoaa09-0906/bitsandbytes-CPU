@@ -92,9 +92,11 @@ def map_tail(t):
 
 
 def map_key(k):
+    if k in ("conv2.weight", "conv2.bias"):
+        return "post_quant_conv." + k.split(".", 1)[1]
     m = re.match(r"^decoder\.(.*)$", k)
     if not m:
-        return None                     # encoder / conv1 / conv2 本轮不映射
+        return None                     # encoder / conv1 本轮不映射
     t = m.group(1)
     if t.startswith("conv1."):
         return "decoder.conv_in." + t.split(".", 1)[1]
@@ -171,7 +173,8 @@ def main():
 
     m = AutoencoderKLWan()
     ref = m.state_dict()
-    dec_ref = {k: v for k, v in ref.items() if k.startswith("decoder.")}
+    dec_ref = {k: v for k, v in ref.items()
+               if k.startswith("decoder.") or k.startswith("post_quant_conv.")}
     missing = [k for k in dec_ref if k not in new]
     extra = [k for k in new if k not in dec_ref]
     bad = [(k, tuple(new[k].shape), tuple(dec_ref[k].shape))
