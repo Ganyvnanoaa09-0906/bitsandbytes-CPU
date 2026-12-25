@@ -466,6 +466,34 @@ kernel the import fails loudly.
 **Storage**: 2-bit 2.5 bits/weight, 3-bit 3.5 bits/weight (block=64), against 4.5 for the 4-bit path and
 32 for fp32. Script-level components, not in the wheel.
 
+### 3.10.1 sigma-Lloyd-Max 2-bit weights and mixed precision (dev16)
+
+**Quantiser** (`scripts/lib/quant_lm.py`): block 64, scale = block RMS **sigma** (not absmax),
+levels = the Gaussian Lloyd-Max optimum: +-0.4528 sigma and +-1.5104 sigma (boundary +-0.9816 sigma).
+Same 2.5 bits/weight; on Qwen3-1.7B the q/k/o/down linears drop from relL2 0.52-0.55 (uniform) to
+**0.34-0.35**. Adding block-Hadamard only reaches 0.338 (not worth it); an 8-dim 256-codeword VQ
+codebook is worse at 0.59. The same level family at 3/4 bits gives Gaussian-block relL2 0.183 / 0.096.
+
+**End-to-end (32x32 AR, 512 samples)**: sigma-LM 2-bit val loss 6.8419 / 6.8660 vs fp32
+6.9276 / 6.9562 (two checkpoints) -> **about 0.09 below fp32**; uniform +0.093/+0.117,
+NF +0.015/+0.039. Quantised weight variance is x1.218 (not shrinkage) -- why it lands below fp32 is
+not settled; do not call it free.
+
+**SD1.5 (512^2, 20 steps, seed 1234) -- mixed-precision verdict**:
+
+| config | quantised | result | MAE vs fp32 |
+|---|---|---|---|
+| ff2 | FFN 148.7M, 2-bit | OK apple | 14.48 |
+| attn4_ff2 | attn 93.5M 4-bit + FFN 148.7M 2-bit | OK apple | 27.55 |
+| attn2 | attn 93.5M, 2-bit | red stripes | 52.70 |
+| all2 | UNet+TE+VAE 357.1M, 2-bit | colour noise | 78.74 |
+| attn4_ff2_other4 | above + other 27.9M at 4-bit | colour noise | 84.21 |
+
+=> **The 2-bit sensitive spots are attention and the time-embedding ("other": `time_emb_proj`,
+27.9M).** FFN tolerates 2 bits, attention tolerates 4, other must stay fp32. Memory saved: FFN
+2-bit -0.55 GB, attn4+FFN2 -0.87 GB. Scripts `scripts/lib/quant_lm.py`, `scripts/misc/eval_lm2bit_ar.py`,
+`scripts/misc/sd15_lm2bit.py`; details in `bench_results/2bit_lm.md`. Still script level (no packing / kernel).
+
 ### 3.11 The AVX-512 backend measured: numerics correct, current kernels 0.97-1.02x, peak waits for new kernels
 
 **First real-machine validation** (Ubuntu 22.04 / gcc 11.4 / full-width 512-bit CPU / 2-core container):

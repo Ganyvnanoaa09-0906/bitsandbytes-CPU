@@ -1,3 +1,32 @@
+## v0.50.2.dev16 (unreleased) — 2-bit σ-Lloyd–Max weights + mixed precision; 4-bit optimizer expansion
+
+**2-bit weights: σ-Lloyd–Max quantiser + SD1.5 mixed precision** (script level, not in the wheel)
+
+- `scripts/lib/quant_lm.py`: block=64 **RMS σ** scale + Gaussian Lloyd–Max levels
+  (2-bit ±0.4528σ, ±1.5104σ; boundary ±0.9816σ), same 2.5 bits/weight; 3/4-bit tables included.
+  Qwen3-1.7B linear relL2 0.55 → **0.35**; Hadamard adds only 0.338, an 8-dim VQ codebook is worse (0.59).
+- 32×32 AR validation loss: σ-LM 2-bit 6.8419 vs fp32 6.9276 (**−0.086**, reproduced on a 2nd ckpt);
+  uniform +0.093, NF +0.015. Quantised weight variance ×1.218 (not shrinkage) — why it lands below
+  fp32 is not settled, don't call it free.
+- SD1.5 512×512 mixed precision: **FFN 2-bit (148.7M) works** (MAE 14.48); **attention 4-bit +
+  FFN 2-bit works** (MAE 27.55); attention 2-bit (stripes), all-linear 2-bit (noise) and the
+  "other" time-embedding group (27.9M) at 4-bit (noise) break. Memory saved 0.55 GB / **0.87 GB**.
+- `scripts/misc/eval_lm2bit_ar.py`, `scripts/misc/sd15_lm2bit.py`,
+  `bench_results/2bit_lm.md`; TECH_REPORT §3.10.1, QUICKSTART §4.13 (ZH+EN).
+
+**4-bit optimizer expansion** (CPU)
+
+- `optim_bits=4` for the unified `bnb.optim` classes across all CPU families
+  (AdamW/Adam, Lion, RMSprop, Adagrad, AdEMAMix, LAMB/LARS); state 1.031 B/param.
+- AdamW4bit handles bf16/fp16 parameters (float64 is refused).
+- foreach C multi-tensor entry: 1000×1024 params 15.0 → 7.0 ms local (cloud A/B 1.18× over
+  per-parameter); dropping 6 ctypes.cast per parameter took 15.0 → 9.7 ms first.
+- configurable blocksize 64/128/256/512/1024 (`AdamW4bit(blocksize=...)`), state 1.125→1.008 B/param.
+- state2 (v) now an unsigned 16-level map (code c → c/15, nonzero blocks clamped to 1..15):
+  ~12% better relL2; **the on-disk state2 format changed — old 4-bit state dicts are incompatible**.
+- Windows: export the 4-bit optimizer symbols in `export_avx512.def` / `export_generic.def`, and fix
+  the unescaped `)` in the generic-build echo that made `BNB_BUILD_GENERIC=1` abort.
+
 ## v0.50.2.dev15 — Termux / Android ARM64 is a supported target (2026-12-06)
 
 **Termux support is now verified on real hardware, and it covers the new 3-bit kernels.**

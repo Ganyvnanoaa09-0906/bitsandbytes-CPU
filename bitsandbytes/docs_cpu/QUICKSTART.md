@@ -557,6 +557,13 @@ w3 = dequantize_n(packed3, absmax3, meta3)
 ⚠️ **状态：脚本级组件（仓库根目录），尚未进 wheel**；它是"格式与测量"的参考实现，
 不是训练主路径的一部分。
 
+**dev16：σ-Lloyd–Max 2-bit 与混合精度**（`scripts/lib/quant_lm.py`、`bench_results/2bit_lm.md`）：
+块内 RMS σ 尺度 + 高斯 Lloyd–Max 4 级（±0.4528σ / ±1.5104σ，门限 ±0.9816σ）——Qwen3-1.7B 的 relL2
+0.55 → **0.35**；32×32 AR val loss **6.8419 vs fp32 6.9276**（低 0.09，两个 ckpt 一致）。
+SD1.5 混合精度判决：只 FFN 2-bit ✓（MAE 14.5）、**attention 4-bit + FFN 2-bit ✓（MAE 27.6）**、
+attention 2-bit ✗、other（time_emb_proj 27.9M）4-bit ✗。省内存 0.55 / 0.87 GB。
+脚本级、未进 wheel。
+
 ### 4.14 AVX-512 构建（实验性）
 
 CPU 后端在 AVX2 之外还有一套手写 AVX-512 内核（4-bit 反量化的 16-lane 路径、bf16 GEMV 的

@@ -433,6 +433,33 @@ CPU **53%**（共享 L3 被挤），投影 1.1~1.3× < 顺序 1.51×；**但保�
 **存储**：2-bit 2.5 bit/权重、3-bit 3.5 bit/权重（block=64），对比 4-bit 的 4.5 与 fp32 的 32。
 脚本级组件，未进 wheel。
 
+### 3.10.1 2-bit 权重的 σ-Lloyd–Max 量化与混合精度（dev16）
+
+**量化器**（`scripts/lib/quant_lm.py`）：block=64，尺度用块内 RMS **σ**（不是 absmax），
+电平取高斯 Lloyd–Max 最优 4 级：±0.4528σ、±1.5104σ（门限 ±0.9816σ）。同样 2.5 bit/权重，
+Qwen3-1.7B 的 q/k/o/down 四个 Linear 的 relL2 从 uniform 的 0.52–0.55 → **0.34–0.35**；
+再叠 block-Hadamard 只到 0.338（不值），8 维 256 码字向量码本 0.59（更差）。
+3/4-bit 同族表的高斯块 relL2 = 0.183 / 0.096。
+
+**端到端（32×32 AR，512 条验证）**：σ-LM 2-bit val loss 6.8419 / 6.8660，fp32
+6.9276 / 6.9562（两个 ckpt）→ **比 fp32 还低 ~0.09**；uniform +0.093/+0.117，NF +0.015/+0.039。
+量化后权重方差 ×1.218（不是 shrink）——低于 fp32 的原因未坐实，别当"免费赚"。
+
+**SD1.5（512²，20 步，seed 1234）——混合精度判决**：
+
+| 配置 | 量化权重 | 结果 | MAE vs fp32 |
+|---|---|---|---|
+| ff2 | FFN 148.7M 2-bit | ✓ 苹果 | 14.48 |
+| attn4_ff2 | attn 93.5M 4-bit + FFN 148.7M 2-bit | ✓ 苹果 | 27.55 |
+| attn2 | attn 93.5M 2-bit | ✗ 红竖条纹 | 52.70 |
+| all2 | UNet+TE+VAE 357.1M 2-bit | ✗ 彩色噪声 | 78.74 |
+| attn4_ff2_other4 | 再加 other 27.9M 4-bit | ✗ 彩色噪声 | 84.21 |
+
+⇒ **2-bit 的敏感点是 attention 与 time-embedding（other：`time_emb_proj` 27.9M）**。
+FFN 可以 2-bit、attention 可以 4-bit、other 必须 fp32。省内存：FFN 2-bit −0.55 GB，
+attn4+FFN2 −0.87 GB。脚本 `scripts/lib/quant_lm.py`、`scripts/misc/eval_lm2bit_ar.py`、
+`scripts/misc/sd15_lm2bit.py`；明细 `bench_results/2bit_lm.md`。仍是脚本级（无打包/无内核）。
+
 ### 3.11 AVX-512 后端实测：数值全对，现有内核 0.97~1.02×，峰值要等新内核
 
 **第一次真机验证**（Ubuntu 22.04 / gcc 11.4 / 全宽 512 位 CPU / 2 核容器）：

@@ -646,6 +646,14 @@ w3 = dequantize_n(packed3, absmax3, meta3)
 ⚠️ **Status: script-level components (repo root), not in the wheel**; they are the reference
 implementation of the format and its measurements, not part of the training path.
 
+**dev16: sigma-Lloyd-Max 2-bit and mixed precision** (`scripts/lib/quant_lm.py`,
+`bench_results/2bit_lm.md`): block RMS sigma scale + Gaussian Lloyd-Max 4 levels
+(+-0.4528 sigma / +-1.5104 sigma, boundary +-0.9816 sigma) -- Qwen3-1.7B relL2 0.55 -> **0.35**;
+32x32 AR val loss **6.8419 vs fp32 6.9276** (0.09 lower, consistent on two checkpoints).
+SD1.5 mixed precision: FFN-only 2-bit OK (MAE 14.5), **attention 4-bit + FFN 2-bit OK (MAE 27.6)**,
+attention 2-bit broken, other (time_emb_proj, 27.9M) at 4-bit broken. Memory saved 0.55 / 0.87 GB.
+Script level, not in the wheel.
+
 ### 4.14 AVX-512 builds (experimental)
 
 Beyond AVX2 the CPU backend has a second set of hand-written AVX-512 kernels (the 16-lane 4-bit
