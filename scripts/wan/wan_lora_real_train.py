@@ -20,6 +20,8 @@ from peft import LoraConfig, get_peft_model
 from wan_lora_smoke import load_lean, quantize_linears, rss
 
 torch.set_num_threads(6)
+SEED = int(os.environ.get("SEED", "1234"))
+torch.manual_seed(SEED)
 LAT = os.environ.get("WAN_LAT", r"D:\work\_wan_real_latents.pt")
 TXT = os.environ.get("WAN_TXT", r"D:\work\_wan_caption_hidden.pt")
 STEPS = int(os.environ.get("STEPS", "30"))

@@ -57,3 +57,13 @@
 - 画面：20 步的 base 人像更清楚（五官/姿势更稳）；LoRA 版有可见变化，但差异不大。
 - 8 步 → 20 步：MAE 5.29 → 4.48（LoRA 与 base 的差距反而略小）。
 - 产物：`D:\work\_wan_lora_eval20\{base,lora}\`（frame_*.png / anim.gif / frames.npy）。
+
+## 加长到 120 步（2026-12-26）
+
+- 训练脚本加了 `SEED`（`torch.manual_seed(SEED)`），`STEPS=120 LR=1e-4 SEED=1234`
+  → adapter `D:\work\_wan_lora_adapter_120`；**120 步、7.5 轮、1412 s（均 11.8 s/步）**。
+- loss（每 30 步均值）：**0.5504 → 0.3676 → 0.3891 → 0.3201**（min 0.209, max 1.253）。
+- 8 步采样对照（同 seed=1234、caption #0、256²×9帧）：base 258.0 s / lora 265.0 s
+  → **全帧 MAE 4.51 / 255**（逐帧 5.38 → 3.81），帧间 |Δ| base 5.96 / lora 6.33。
+- 对比 30 步的 5.29：**MAE 反而略小**（30 步那次没设 seed，LoRA 初始化的随机性不一样；
+  且 MAE 只是“离 base 多远”，不是质量）。⇒ 拉长步数没有把“可见变化”放大；loss 是降了。
