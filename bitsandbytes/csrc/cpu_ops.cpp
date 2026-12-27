@@ -3590,6 +3590,14 @@ static void optimizer_4bit_blockwise_avx2(
     const __m256 om3 = _mm256_set1_ps(1.0f - P.beta3);
     const __m256 vss = _mm256_set1_ps(P.step_size);
     const __m256 veps = _mm256_set1_ps(P.correction2 * P.eps);
+    // AdEMAMix: scalar opt_update_p semantics
+    //   p -= lr * ((m / c1 + alpha * s3) / (sqrt(v) / c2 + eps));  then p *= (1 - lr*wd)
+    const __m256 vc1 = _mm256_set1_ps(P.correction1);
+    const __m256 vc2 = _mm256_set1_ps(P.correction2);
+    const __m256 vlr = _mm256_set1_ps(P.lr);
+    const __m256 valpha = _mm256_set1_ps(P.alpha);
+    const __m256 veps0 = _mm256_set1_ps(P.eps);
+    const __m256 vwdecay = _mm256_set1_ps(1.0f - P.lr * P.weight_decay);
     const __m256i v15 = _mm256_set1_epi32(15);
     const __m256i vzi = _mm256_setzero_si256();
     const __m256 mask4 = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
@@ -3684,10 +3692,20 @@ static void optimizer_4bit_blockwise_avx2(
             v = _mm256_add_ps(_mm256_mul_ps(v, vb2), _mm256_mul_ps(om2, _mm256_mul_ps(gv, gv)));
             m = _mm256_add_ps(_mm256_mul_ps(m, vb1), _mm256_mul_ps(om1, gv));
             if (ademamix) s3 = _mm256_add_ps(_mm256_mul_ps(s3, vb3), _mm256_mul_ps(om3, gv));
-            __m256 pn = _mm256_add_ps(pv, _mm256_mul_ps(vss,
-                _mm256_div_ps(m, _mm256_add_ps(_mm256_sqrt_ps(v), veps))));
+            __m256 pn;
+            if (ademamix) {
+                // FIX 2026-12-27: this vector path used the Adam formula for AdEMAMix and
+                // ignored alpha / the slow EMA s3 (only the scalar tail was correct).
+                // Use the same maths as the scalar opt_update_p.
+                __m256 numer = _mm256_add_ps(_mm256_div_ps(m, vc1), _mm256_mul_ps(valpha, s3));
+                __m256 denom = _mm256_add_ps(_mm256_div_ps(_mm256_sqrt_ps(v), vc2), veps0);
+                pn = _mm256_sub_ps(pv, _mm256_mul_ps(vlr, _mm256_div_ps(numer, denom)));
+            } else {
+                pn = _mm256_add_ps(pv, _mm256_mul_ps(vss,
+                    _mm256_div_ps(m, _mm256_add_ps(_mm256_sqrt_ps(v), veps))));
+            }
             if (P.weight_decay > 0.0f)
-                pn = _mm256_mul_ps(pn, _mm256_set1_ps(1.0f - P.lr * P.weight_decay));
+                pn = _mm256_mul_ps(pn, vwdecay);
             if constexpr (std::is_same<T, float>::value) {
                 _mm256_storeu_ps(static_cast<float*>(p) + i, pn);
             } else {

@@ -47,8 +47,12 @@ def test_native_vs_torch_fallback(dtype):
         a4._set_force_torch(False)
     diff = (p1.float() - p2.float()).abs()
     rel = (diff.norm() / p1.float().norm()).item()
-    # same arithmetic, fp32 rounding order differs -> tiny differences (bf16 ~1e-9, fp16 ~3e-6)
-    assert rel < 1e-4, (dtype, rel, diff.max().item())
+    # Same arithmetic, but the fp32 rounding order differs slightly between the native kernel
+    # and torch (e.g. om1 is 1.0f - beta1 in the kernel).  On 16-bit params a 1-ulp fp32
+    # difference can flip a handful of state codes at a quantization boundary, which moves a
+    # few params by ~1 storage ulp (measured with the zig-built dev DLL: bf16 rel 1.3e-4 on
+    # 3/8192 elements; the MSVC-built DLL happened to flip none on this seed).
+    assert rel < 3e-4, (dtype, rel, diff.max().item())
     print("[PASS] %s AdamW4bit native ~= pure-torch fallback (5 steps, rel %.2e)" % (dtype, rel))
 
 
