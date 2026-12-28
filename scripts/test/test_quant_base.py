@@ -44,6 +44,16 @@ def _ref_dequant(weight, quant_dtype, blocksize):
         if quant_dtype in ("8bit", "int8"):
             wq, state = quantize_blockwise(w.reshape(-1), blocksize=blocksize)
             return dequantize_blockwise(wq, state, blocksize=blocksize).reshape(w.shape)
+        if quant_dtype in ("q2", "q2bit"):
+            from quant2bit import quantize as _q2q, dequantize as _q2d
+
+            pk, am, n0, pad0, sh0 = _q2q(w, block=blocksize or 64)
+            return _q2d(pk, am, n0, pad0, sh0, block=blocksize or 64)
+        if quant_dtype in ("q3", "q3bit"):
+            from bitsandbytes import q3bit
+
+            packed, absmax = q3bit.quantize_3bit(w, block=blocksize or 64)
+            return q3bit.dequantize_3bit(packed, absmax, w.shape, block=blocksize or 64)
         wq, state = quantize_4bit(w, quant_type=quant_dtype[:3], blocksize=blocksize)
         return dequantize_4bit(wq, state, blocksize=blocksize,
                                quant_type=quant_dtype)
@@ -118,6 +128,8 @@ if __name__ == "__main__":
     _test_one("8bit")
     _test_one("nf4")
     _test_one("fp4")
+    _test_one("q3")
+    _test_one("q2")
 
     class MiniNet(nn.Module):
         def __init__(self):
@@ -134,6 +146,8 @@ if __name__ == "__main__":
 
     _test_apply(MiniNet, "8bit")
     _test_apply(MiniNet, "nf4")
+    _test_apply(MiniNet, "q3")
+    _test_apply(MiniNet, "q2")
 
     print("-" * 70)
     print("ALL PASSED")

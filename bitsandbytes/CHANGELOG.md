@@ -27,6 +27,32 @@
 - Windows: export the 4-bit optimizer symbols in `export_avx512.def` / `export_generic.def`, and fix
   the unescaped `)` in the generic-build echo that made `BNB_BUILD_GENERIC=1` abort.
 
+**q3 full-parameter training: codes become learnable — `quant_base` + `quant_dtype="q3"`, new `ste_mode`** (script level)
+
+- Same q3 format as the stable `q3bit` (3 bytes / 8 weights + fp32 absmax per 64): `q3bit.QuantLinear3bit`
+  stays "frozen base + LoRA"; `quant_base` + `quant_dtype="q3"` is the full-parameter training path
+  (LSQ scales since dev16; dev17 adds learnable codes via `ste_mode`). Also brings the q3/q2
+  `quant_base` support (`QuantLinearTrainable` q3/q2 branches, `train.py --quant_dtype q3|q2`,
+  `test_quant_base_q3_train.py`) onto this branch.
+- `QuantLinearTrainable(..., ste_mode=...)`: `latent` / `latent_fp16` (shadow weight + STE),
+  `codes` (stochastic-rounding code steps from ∂L/∂w, no shadow), `codes_ef` (error feedback, fp16 residual).
+  Default `None` = LSQ unchanged. One code step per element per call (clamped); `step_codes(lr)`,
+  `refresh_codes()`, `training_state_bytes()`; `apply_method(..., skip_names=("lm_head",))` keeps lm_head fp32.
+- q3 dequant now runs through a custom autograd Function (`_Q3DequantFn`, latent `_Q3SteFn`): analytic scale
+  gradient, saves only wq+scale (without it a 1.3B model OOMs on the first training step, ~20 GB intermediates).
+- ToyLM (296k, held-out eval, 3 seeds): 30 steps fp32 0.0055 / q3 LSQ 4.14 / **codes 0.0048** / codes_ef 0.0059 /
+  latent 0.0065 / latent_fp16 0.0001; 100 steps fp32 0.0003 / codes 0.0010 / latent 0.0004 / LSQ 0.586.
+  Second ToyLM (d=256, 3 layers, 1.64M, 50 steps): fp32 6.2e-6 / codes 7.5e-4 / codes_ef 1.1e-3 / LSQ 9.2e-2.
+  Active bytes at 30 steps: fp32+AdamW 3.55 MB; codes 369 KB (1/9.6); codes_ef 926 KB; latent fp32 3.71 MB.
+- Real models from models.7z (deepseek-coder-1.3b-base / qwen3.5-0.8B / qwen3-1.7B; fp32→q3, seq 32, 3 steps,
+  AdamW 1e-4): q3 PTQ eval 5.5776 / 7.0369 / 10.6988 → **LSQ 3 steps 5.4777 / 6.7287 / 7.8372** (all improve).
+  `codes`/`codes_ef` at code_lr 0.02 hurt pretrained models (deepseek eval 16.10 / 12.70; gradient-selected
+  full-code-step flips overshoot — random flips of 39,502 codes only +0.004); `latent_fp16` with fp16 AdamW
+  unstable on qwen3.5 (6.91→16.43); fp32 `latent` learns (train batch 7.30→0.29 in 3 steps) but needs fp32
+  memory. → Use LSQ on pretrained models; codes modes are for from-scratch training.
+- Tests/docs: `test_quant_base_q3_ste_unit.py`, `test_quant_base_q3_ste_train.py`, `q3_ste_matrix.py`,
+  `test_q3_fullparam_real.py`, `q3_fullparam_scan.py`; `Q3_FULLPARAM_STE_TEST.md`, `Q3BIT_STABLE.md §9`.
+
 ## v0.50.2.dev15 — Termux / Android ARM64 is a supported target (2026-12-06)
 
 **Termux support is now verified on real hardware, and it covers the new 3-bit kernels.**

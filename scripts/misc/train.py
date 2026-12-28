@@ -109,7 +109,7 @@ def parse_args():
     p.add_argument("--alpha", type=int, default=16)
     p.add_argument("--lora_dropout", type=float, default=0.05)
     p.add_argument("--num_virtual_tokens", type=int, default=20)
-    p.add_argument("--quant_dtype", default="nf4", choices=["nf4", "fp4", "8bit"])
+    p.add_argument("--quant_dtype", default="nf4", choices=["nf4", "fp4", "8bit", "q3", "q2"])
     p.add_argument("--cache_dequant", action="store_true", default=True)
     p.add_argument("--blocksize", type=int, default=None)
     # RL（rest / rloo）参数

@@ -275,14 +275,104 @@ class QuantLinearLora(nn.Module):
                 f"cache={self.cache_dequant}")
 
 
+class _Q3DequantFn(torch.autograd.Function):
+    """q3 反量化 + 解析反向（训练真实大模型时省内存）。
+
+    普通 autograd 写法 ``codes*(am/3.5)-am``（am = scale.repeat_interleave(block)）会保存
+    codes.float()/am/am/3.5 等整层大小的中间量（1.3B 模型约 20 GB）→ 真实模型训练第一步 OOM。
+    这里前向公式不变（逐位一致），反向只对 scale 求解析梯度：
+        ∂L/∂scale_b = Σ_{i∈block b} grad_i * (code_i/3.5 - 1)
+    只保存 wq（uint8 打包码）+ scale。
+    """
+
+    @staticmethod
+    def forward(ctx, wq, scale, block, out_f, in_f):
+        from bitsandbytes import q3bit
+        n = out_f * in_f
+        codes = q3bit.unpack_3bit(wq, block).reshape(-1)[:n].float()
+        am = scale.reshape(-1).repeat_interleave(block)[:n]
+        ctx.save_for_backward(wq, scale)
+        ctx.block = block
+        ctx.out_f = out_f
+        ctx.in_f = in_f
+        ctx.n = n
+        return (codes * (am / 3.5) - am).reshape(out_f, in_f)
+
+    @staticmethod
+    def backward(ctx, grad_w):
+        from bitsandbytes import q3bit
+        wq, scale = ctx.saved_tensors
+        n, b = ctx.n, ctx.block
+        nb = int(scale.numel())
+        codes = q3bit.unpack_3bit(wq, b).reshape(-1)[:n].float()
+        g = grad_w.reshape(-1)
+        m = nb * b
+        if m > n:
+            pad = m - n
+            codes = torch.cat([codes, codes.new_zeros(pad)])
+            g = torch.cat([g, g.new_zeros(pad)])
+        coeff = codes.view(nb, b) / 3.5 - 1.0
+        gs = (g.view(nb, b) * coeff).sum(dim=1)
+        return None, gs.reshape(scale.shape).to(scale.dtype), None, None, None
+
+
+class _Q3SteFn(torch.autograd.Function):
+    """latent 影子 → q3 量化码字 → 反量化；STE 反向（真实大模型省内存）。
+
+    前向：q = round(clamp(latent/(scale/3.5)+3.5, 0, 7)); dq = q*(scale/3.5) − scale。
+    反向：∂L/∂latent = ∂L/∂w（恒等直通）；∂L/∂scale_b = Σ_{i∈block b} grad_i·(q_i/3.5 − 1)。
+    只保存 latent + scale（不保存 q/step/dq 等整层中间量）。
+    """
+
+    @staticmethod
+    def forward(ctx, latent, scale, block, out_f, in_f):
+        n = out_f * in_f
+        nb = int(scale.numel())
+        lat = latent.detach().float().reshape(-1)
+        pad = nb * block - n
+        if pad:
+            lat = torch.cat([lat, lat.new_zeros(pad)])
+        am = scale.reshape(-1).float()
+        step = (am / 3.5).clamp_min(1e-12)
+        q = torch.round(lat.view(nb, block) / step.unsqueeze(1) + 3.5).clamp(0, 7)
+        dq = (q * step.unsqueeze(1) - am.unsqueeze(1)).reshape(-1)[:n].reshape(out_f, in_f)
+        ctx.save_for_backward(latent, scale)
+        ctx.block = block
+        ctx.n = n
+        ctx.nb = nb
+        return dq
+
+    @staticmethod
+    def backward(ctx, grad_w):
+        latent, scale = ctx.saved_tensors
+        n, b, nb = ctx.n, ctx.block, ctx.nb
+        lat = latent.detach().float().reshape(-1)
+        pad = nb * b - n
+        if pad:
+            lat = torch.cat([lat, lat.new_zeros(pad)])
+        am = scale.reshape(-1).float()
+        step = (am / 3.5).clamp_min(1e-12)
+        q = torch.round(lat.view(nb, b) / step.unsqueeze(1) + 3.5).clamp(0, 7)
+        g = grad_w.reshape(-1)
+        if pad:
+            g = torch.cat([g, g.new_zeros(pad)])
+        gs = (g.view(nb, b) * (q / 3.5 - 1.0)).sum(dim=1)
+        return grad_w.to(latent.dtype), gs.reshape(scale.shape).to(scale.dtype), None, None, None
+
+
 class QuantLinearTrainable(nn.Module):
     """量化基座直接训练 —— 真量化存储 + LSQ 可学习标度（R7）。
 
     与旧伪量化（fp32 master 驻留、不减内存）不同，本版把基座权重真正存成
-    8bit/NF4/FP4 码字，fp32 master 权重不再驻留：
+    8bit/NF4/FP4/q3 码字，fp32 master 权重不再驻留：
 
       - 8bit：权重 1 B/元素，省 75%
       - 4bit(nf4/fp4)：权重 0.5 B/元素，省 87.5%
+      - q3：3 bit/元素 + 每 64 个一个 fp32 absmax ≈ 0.44 B/元素，省 89%
+
+    q3 用的是 bitsandbytes.q3bit 的块对称 3-bit 布局（3 字节/8 权重，无码本）：
+    ``w = code * (absmax/3.5) - absmax``，code ∈ [0,7]。梯度只流进 absmax（LSQ），
+    而 absmax 同时出现在一次项和常数项里，所以它对 loss 的导数是 ``Σ(∂L/∂w)·(code/3.5 - 1)``。
 
     训练时仅学习 per-block 标度 ``scale``（LSQ，Learned Step-size Quantization）：
 
@@ -295,13 +385,53 @@ class QuantLinearTrainable(nn.Module):
     """
 
     def __init__(self, weight: torch.Tensor, bias, quant_dtype: str = "nf4",
-                 blocksize: int | None = None):
+                 blocksize: int | None = None, ste_mode: str | None = None):
         super().__init__()
         self.out_features, self.in_features = weight.shape
         self.quant_dtype = quant_dtype
+        # q3 码字可学模式（默认 None = 旧行为：只学 scale）：
+        #   "latent"        fp32 影子权重 + STE（前向量化码字，反向直通 latent）
+        #   "latent_fp16"   fp16 影子权重 + STE
+        #   "codes"         无影子：按梯度对 3-bit 码字做随机舍入更新
+        #   "codes_ef"      无影子：按梯度更新码字 + fp16 误差反馈（error feedback）
+        # 非 q3 量化档仅支持 None。
+        self.ste_mode = None if ste_mode in (None, "", "none") else ste_mode
+        self._gw = None
 
         w = weight.detach().float()
-        if quant_dtype in ("8bit", "int8"):
+        if quant_dtype in ("q2", "q2bit"):
+            from quant2bit import quantize as _q2_quantize, nf_table
+
+            self.blocksize = blocksize or 64
+            packed, absmax, _n0, _pad0, _shape0 = _q2_quantize(w, block=self.blocksize)
+            self.register_buffer("wq", packed)                              # 2-bit 打包码（4 个/字节，冻结）
+            self.register_buffer("code", torch.from_numpy(nf_table(2)).float())  # NF2 四级电平
+            self.scale = nn.Parameter(absmax.detach().float().clone())      # per-block absmax（LSQ）
+        elif quant_dtype in ("q3", "q3bit"):
+            from bitsandbytes import q3bit
+
+            self.blocksize = blocksize or 64
+            wq, absmax = q3bit.quantize_3bit(w, block=self.blocksize)
+            if self.ste_mode is None:
+                self.register_buffer("wq", wq)                              # 3-bit 打包码（冻结）
+                self.register_buffer("code", None)                          # 3-bit 无码本
+                self.scale = nn.Parameter(absmax.detach().float().clone())  # per-block absmax（LSQ）
+            elif self.ste_mode in ("latent", "latent_fp16", "codes", "codes_ef"):
+                n = self.out_features * self.in_features
+                nb = (n + self.blocksize - 1) // self.blocksize
+                self.register_buffer("wq", wq.reshape(-1).reshape(nb, -1).contiguous())
+                self.register_buffer("code", None)
+                self.scale = nn.Parameter(absmax.detach().float().reshape(-1).clone())
+                if self.ste_mode == "latent":
+                    self.latent = nn.Parameter(w.clone())                   # fp32 影子（STE）
+                elif self.ste_mode == "latent_fp16":
+                    self.latent = nn.Parameter(w.to(torch.float16).clone())  # fp16 影子（STE）
+                elif self.ste_mode == "codes_ef":
+                    self.register_buffer("res", torch.zeros(nb * self.blocksize,
+                                                           dtype=torch.float16))  # 码字单位残差
+            else:
+                raise ValueError(f"unsupported ste_mode: {self.ste_mode!r}")
+        elif quant_dtype in ("8bit", "int8"):
             self.blocksize = blocksize or 256
             wq, state = quantize_blockwise(w.reshape(-1), blocksize=self.blocksize)
         elif quant_dtype.startswith(("nf4", "fp4")):
@@ -311,9 +441,13 @@ class QuantLinearTrainable(nn.Module):
         else:
             raise ValueError(f"unsupported quant_dtype: {quant_dtype!r}")
 
-        self.register_buffer("wq", wq)                                  # uint8 码字（冻结）
-        self.register_buffer("code", state.code.float().clone())        # 码本（与量化内核一致）
-        self.scale = nn.Parameter(state.absmax.detach().float().clone())  # LSQ 可学习标度
+        if self.ste_mode is not None and quant_dtype not in ("q3", "q3bit"):
+            raise ValueError("ste_mode 目前只支持 quant_dtype='q3'")
+
+        if quant_dtype not in ("q3", "q3bit", "q2", "q2bit"):
+            self.register_buffer("wq", wq)                              # uint8 码字（冻结）
+            self.register_buffer("code", state.code.float().clone())    # 码本（与量化内核一致）
+            self.scale = nn.Parameter(state.absmax.detach().float().clone())  # LSQ 可学习标度
 
         if bias is not None:
             self.bias = nn.Parameter(bias.detach().float().clone())
@@ -322,6 +456,20 @@ class QuantLinearTrainable(nn.Module):
 
     def _dequant(self) -> torch.Tensor:
         n = self.out_features * self.in_features
+        if self.quant_dtype in ("q2", "q2bit"):
+            # 4 个 2-bit 索引/字节（最低位在前，与 quant2bit 一致）；w = NF2[idx] * absmax
+            p = self.wq.reshape(-1).long()
+            idx = torch.stack([p & 3, (p >> 2) & 3, (p >> 4) & 3, (p >> 6) & 3],
+                              dim=1).reshape(-1)[:n]
+            codes = self.code[idx]
+            am = self.scale.repeat_interleave(self.blocksize)[:n]
+            return (codes * am).reshape(self.out_features, self.in_features)
+        if self.quant_dtype in ("q3", "q3bit"):
+            # code∈[0,7]，中心 3.5：w = code*(absmax/3.5) - absmax（与 q3bit._dequantize_torch 一致）
+            # 不能走 q3bit.dequantize_3bit（native kernel，autograd 断在 ctypes）；
+            # 自定义 Function 前向同式、反向解析（只保存 wq+scale，避免整层中间量）。
+            return _Q3DequantFn.apply(self.wq, self.scale, self.blocksize,
+                                      self.out_features, self.in_features)
         if self.quant_dtype in ("8bit", "int8"):
             codes = self.code[self.wq.reshape(-1).long()]               # [n]
         else:
@@ -333,18 +481,111 @@ class QuantLinearTrainable(nn.Module):
         scale = self.scale.repeat_interleave(self.blocksize)[:n]        # [n]
         return (codes * scale).reshape(self.out_features, self.in_features)
 
+    def _dequant_ste(self) -> torch.Tensor:
+        """latent 影子权重 → 用当前（可学）scale 重新量化成 q3 码字 → 反量化。
+
+        前向值 = 量化重构值；反向 ∂L/∂latent = ∂L/∂w（straight-through）。
+        scale 的梯度走 LSQ 公式（码字在该步视为常数）。
+        """
+        return _Q3SteFn.apply(self.latent, self.scale, self.blocksize,
+                              self.out_features, self.in_features)
+
+    def _gw_hook(self, g: torch.Tensor) -> None:
+        self._gw = g.detach()
+
+    @torch.no_grad()
+    def step_codes(self, lr: float) -> int:
+        """低内存码字更新（无影子权重）。按最新捕获的 ∂L/∂w 直接改 3-bit 码字。
+
+        codes/步：u = -(lr * g) / (scale/3.5) 是"码字单位"的期望连续位移；
+          - ste_mode="codes"    : 随机舍入 round(u)（无额外状态，无偏）
+          - ste_mode="codes_ef" : 确定性误差反馈 round(u + res)，res 存 fp16
+        更新后重新 pack 回 wq；返回本次翻转的码字数。
+        """
+        if self.ste_mode not in ("codes", "codes_ef") or self._gw is None:
+            return 0
+        from bitsandbytes import q3bit
+
+        n = self.out_features * self.in_features
+        nb = self.scale.numel()
+        block = self.blocksize
+        m = nb * block
+        g = self._gw.reshape(-1)[:n].float()
+        if m > n:
+            g = torch.cat([g, g.new_zeros(m - n)])
+        am = self.scale.detach().reshape(-1).float()
+        step = (am / 3.5).clamp_min(1e-12).repeat_interleave(block)
+        u = -(float(lr) * g) / step
+        codes = q3bit.unpack_3bit(self.wq, block).reshape(-1).long()
+        if self.ste_mode == "codes":
+            # 每步每元素最多翻 1 个码：梯度重尾（|u|>1）时一次翻多个码 = 权重跳 2-3σ，
+            # 真实预训练模型上会立刻打坏（见 Q3_FULLPARAM_STE_TEST.md §8）。clamp 后仍无偏
+            # 之外只对 |u|>1 的极端元素有饱和，短步训练里可接受。
+            u = u.clamp(-1.0, 1.0)
+            fl = torch.floor(u)
+            dc = fl + (torch.rand_like(u) < (u - fl)).float()
+        else:
+            tot = u + self.res.float()
+            dc = torch.round(tot).clamp(-1.0, 1.0)   # 每步最多 1 码；超额留在 res 里
+            self.res.copy_((tot - dc).to(self.res.dtype))
+        new = (codes + dc.long()).clamp_(0, 7).to(torch.uint8)
+        nchg = int((new != codes.to(torch.uint8)).sum().item())
+        self.wq = q3bit.pack_3bit(new.reshape(nb, block))
+        self._gw = None
+        return nchg
+
+    @torch.no_grad()
+    def refresh_codes(self) -> int:
+        """latent 模式：把当前 latent 量化后的码字写回打包缓冲 wq（训练后/导出用）。"""
+        if self.ste_mode not in ("latent", "latent_fp16"):
+            return 0
+        from bitsandbytes import q3bit
+
+        n = self.out_features * self.in_features
+        nb = self.scale.numel()
+        block = self.blocksize
+        lat = self.latent.detach().float().reshape(-1)
+        pad = nb * block - n
+        if pad:
+            lat = torch.cat([lat, lat.new_zeros(pad)])
+        step = (self.scale.detach().float().reshape(-1) / 3.5).clamp_min(1e-12)
+        q = torch.round(lat.view(nb, block) / step.unsqueeze(1) + 3.5).clamp(0, 7).to(torch.uint8)
+        self.wq = q3bit.pack_3bit(q)
+        return int(q.numel())
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.ste_mode in ("latent", "latent_fp16"):
+            return F.linear(x, self._dequant_ste(), self.bias)
+        if self.ste_mode in ("codes", "codes_ef"):
+            w = self._dequant()
+            self._gw = None
+            if torch.is_grad_enabled() and w.requires_grad:
+                w.register_hook(self._gw_hook)
+            return F.linear(x, w, self.bias)
         return F.linear(x, self._dequant(), self.bias)
 
     def quant_weight_bytes(self) -> int:
-        """本层量化基座实际占用的内存字节（码字 + 标度 + 码本）。"""
+        """本层量化基座实际占用的内存字节（码字 + 标度 + 码本；q3 无码本）。"""
+        code_bytes = 0 if self.code is None else self.code.numel() * self.code.element_size()
         return (self.wq.numel() * self.wq.element_size()
                 + self.scale.numel() * self.scale.element_size()
-                + self.code.numel() * self.code.element_size())
+                + code_bytes)
+
+    def training_state_bytes(self) -> int:
+        """为训练码字额外驻留的字节：latent 影子（若有）+ 误差反馈残差（若有）。"""
+        extra = 0
+        if self.ste_mode in ("latent", "latent_fp16"):
+            extra += self.latent.numel() * self.latent.element_size()
+        if self.ste_mode == "codes_ef":
+            extra += self.res.numel() * self.res.element_size()
+        return extra
 
     def extra_repr(self) -> str:
-        return (f"out={self.out_features}, in={self.in_features}, "
-                f"quant={self.quant_dtype}, bs={self.blocksize}, LSQ")
+        s = (f"out={self.out_features}, in={self.in_features}, "
+             f"quant={self.quant_dtype}, bs={self.blocksize}, LSQ")
+        if self.ste_mode is not None:
+            s += f", ste={self.ste_mode}"
+        return s
 
 
 def quantize_model_8bit_lora(model, lora_r: int = 8, lora_alpha: int = 16,

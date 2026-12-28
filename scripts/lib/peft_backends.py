@@ -140,7 +140,9 @@ def _apply_full(model: nn.Module) -> MethodInfo:
 
 
 def _apply_quant_base(model: nn.Module, quant_dtype: str = "nf4",
-                      blocksize: Optional[int] = None) -> MethodInfo:
+                      blocksize: Optional[int] = None,
+                      ste_mode: Optional[str] = None,
+                      skip_names: tuple = ()) -> MethodInfo:
     """量化基座直接训练（真量化存储 + LSQ 可学习标度）。
 
     把 nn.Linear 的权重真正存成 8bit/NF4/FP4 码字（fp32 master 不再驻留），
@@ -155,9 +157,10 @@ def _apply_quant_base(model: nn.Module, quant_dtype: str = "nf4",
     def _replace(module: nn.Module):
         nonlocal n, saved_bytes
         for name, child in list(module.named_children()):
-            if isinstance(child, nn.Linear):
+            if isinstance(child, nn.Linear) and not any(s and s in name for s in skip_names):
                 q = QuantLinearTrainable(
-                    child.weight, child.bias, quant_dtype=quant_dtype, blocksize=blocksize)
+                    child.weight, child.bias, quant_dtype=quant_dtype,
+                    blocksize=blocksize, ste_mode=ste_mode)
                 orig_bytes = child.in_features * child.out_features * 4
                 saved_bytes += orig_bytes - q.quant_weight_bytes()
                 setattr(module, name, q)
@@ -325,7 +328,9 @@ def apply_method(model: nn.Module, method: str,
     if m == "full":
         return _apply_full(model)
     if m == "quant_base":
-        return _apply_quant_base(model, quant_dtype=quant_dtype, blocksize=blocksize)
+        return _apply_quant_base(model, quant_dtype=quant_dtype, blocksize=blocksize,
+                                 ste_mode=extra.get("ste_mode"),
+                                 skip_names=extra.get("skip_names", ()))
     if m == "efst":
         return _apply_efst(model, **extra)
     raise ValueError(f"method {m!r} 未实现")
