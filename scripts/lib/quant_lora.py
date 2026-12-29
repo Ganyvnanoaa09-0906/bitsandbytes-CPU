@@ -327,10 +327,7 @@ class _Q3TrainLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, wq, scale, bias, block, out_f, in_f):
         from bitsandbytes import q3bit
-        n = out_f * in_f
-        codes = q3bit.unpack_3bit(wq, block).reshape(-1)[:n].float()
-        am = scale.reshape(-1).repeat_interleave(block)[:n]
-        w = (codes * (am / 3.5) - am).reshape(out_f, in_f)
+        w = q3bit.dequantize_3bit(wq, scale.reshape(-1), (out_f, in_f), block=block)
         y = x @ w.t()
         if bias is not None:
             y = y + bias
@@ -348,19 +345,22 @@ class _Q3TrainLinearFn(torch.autograd.Function):
         n = ctx.out_f * ctx.in_f
         b = ctx.block
         nb = int(scale.numel())
-        codes = q3bit.unpack_3bit(wq, b).reshape(-1)[:n].float()
-        am = scale.reshape(-1).repeat_interleave(b)[:n]
-        w = (codes * (am / 3.5) - am).reshape(ctx.out_f, ctx.in_f)
+        w = q3bit.dequantize_3bit(wq, scale.reshape(-1),
+                                  (ctx.out_f, ctx.in_f), block=b)
         dy2 = dy.reshape(-1, ctx.out_f)
         x2 = x.reshape(-1, ctx.in_f)
         gx = (dy2 @ w).reshape(x.shape)
         gw = dy2.t() @ x2
+        # w = am*(code/3.5 - 1)  =>  dw/dam = w/am, so  dL/dam_b = sum_{i in b} gw_i*w_i / am_b
+        wv = w.reshape(-1)
+        gwv = gw.reshape(-1)
         m = nb * b
         if m > n:
-            codes = torch.cat([codes, codes.new_zeros(m - n)])
-            gw = torch.cat([gw.reshape(-1), gw.new_zeros(m - n)])
-        coeff = codes.view(nb, b) / 3.5 - 1.0
-        gs = (gw.view(nb, b) * coeff).sum(dim=1).reshape(scale.shape).to(scale.dtype)
+            wv = torch.cat([wv, wv.new_zeros(m - n)])
+            gwv = torch.cat([gwv, gwv.new_zeros(m - n)])
+        prod = (gwv.view(nb, b) * wv.view(nb, b)).sum(dim=1)
+        am = scale.reshape(-1).float().clamp_min(1e-30)
+        gs = (prod / am).reshape(scale.shape).to(scale.dtype)
         gb = dy2.sum(dim=0) if ctx.has_bias else None
         return gx, None, gs, gb, None, None, None
 
