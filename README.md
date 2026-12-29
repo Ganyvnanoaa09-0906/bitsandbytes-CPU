@@ -6,11 +6,11 @@ plus a CPU training toolbox, measured benchmarks and a technical report.
 
 Target hardware: AVX2 x86-64 laptops / Mini-PCs (6 cores, 12–16 GB RAM) and ARM64 NEON devices.
 The fast path is pure CPU (fp32 + oneDNN + fused bnb kernels); the experimental iGPU path
-(`gt1030/`, DirectML/CLBlast) and other offload experiments are kept for the record — they only
+(`gt1030/`, OpenCL/CLBlast) and other offload experiments are kept for the record — they only
 pay off in narrow workloads (see the technical report for the measured pros and cons).
 
 **PyPI: [`bitsandbytes-cpu-fork`](https://pypi.org/project/bitsandbytes-cpu-fork/) · latest published
-release `0.50.2.dev12`; this branch is at `0.50.2.dev15` (dev13–dev15 are branch builds, not yet on PyPI).**
+release `0.50.2.dev14`; this branch is at `0.50.2.dev15`.**
 
 > Release artifacts are built from a `v0.50.2.devNN-cpu` tag; this default branch may lag behind the
 > newest release tag. `0.50.2.dev15` adds verified Android/Termux support (see the changelog).
@@ -233,7 +233,7 @@ bash arm64_selftest.sh
   dev14; 2-bit (dequant-only) remains experimental with no long-run quality study.
 - aarch64 has no PyPI wheel: build from the sdist, or on Android follow `TERMUX_GUIDE.md` —
   Termux builds are verified on-device since dev15.
-- The iGPU/DirectML path is experimental and workload-dependent; the pure-CPU path is the
+- The iGPU (OpenCL/CLBlast) path is experimental and workload-dependent; the pure-CPU path is the
   supported one.
 
 ## License

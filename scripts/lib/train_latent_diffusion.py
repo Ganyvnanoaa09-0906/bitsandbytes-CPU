@@ -124,12 +124,6 @@ def main():
                          '而 0-100 箱最差(0.286) —— 这不是"学得好"，是"高 t 只需复制输入"。')
     ap.add_argument('--beta-start', type=float, default=0.00085)
     ap.add_argument('--beta-end', type=float, default=0.012)
-    # ---- 推理设备（2026-09-23 加，默认 cpu 保持原行为不变）----
-    # 实测：自家 UNet 在 DirectML 上前向快 1.55~2.41x，端到端 DDIM 20 NFE 快 1.72x，
-    # 误差 2.5e-06。但【训练】不能用核显（group_norm 反向回退 CPU，整步慢 1.45x）。
-    # 所以这里只把 val_loss 的前向放到核显，训练照旧在 CPU。
-    ap.add_argument('--infer-device', default='cpu', choices=['cpu', 'dml', 'auto'],
-                    help='验证/推理用哪个设备跑；cpu=原行为，dml=核显，auto=有就用')
     # ---- 文本条件化（2026-09-23 加，默认关闭保持原行为）----
     # 为什么重要：无条件生成要把整个数据分布压进 27M 参数，必然模式平均 -> 出图是色块。
     # 加条件后模型只学 p(x|c)，难度是质的差别，而且可以直接用提示词控制出图。
@@ -280,30 +274,6 @@ def main():
     ema = EMA(model)
     g = torch.Generator().manual_seed(a.seed)
 
-    # ---- 推理后端：训练在 CPU，验证可放核显 ----
-    from infer_backend import InferBackend
-    ibe = InferBackend(model, a.infer_device, verbose=True)
-    if a.infer_device != 'cpu':
-        # 数值自检：建完副本立刻验一次，不一致就直接退回 CPU，不让它污染训练结论
-        try:
-            _err, _verdict = None, None
-            _xb = torch.randn(min(a.batch, 4), C, H, H)
-            _tb = torch.full((_xb.shape[0],), 500, dtype=torch.long)
-            with torch.no_grad():
-                _o = model(_xb, _tb)
-                _ref = _o.sample if hasattr(_o, 'sample') else _o
-            _got = ibe.forward(_xb, _tb)
-            _err = (_got - _ref).abs().max().item() / (_ref.abs().max().item() + 1e-12)
-            if _err >= 1e-2:
-                print('[infer] ⚠️ 自检误差 %.3e 过大，退回 CPU 推理' % _err, flush=True)
-                ibe = InferBackend(model, 'cpu', verbose=False)
-            else:
-                print('[infer] 自检通过：相对误差 %.3e（fp32 噪声级）' % _err, flush=True)
-        except Exception as e:
-            print('[infer] ⚠️ 自检失败（%s: %s），退回 CPU 推理'
-                  % (type(e).__name__, str(e)[:80]), flush=True)
-            ibe = InferBackend(model, 'cpu', verbose=False)
-
     def set_lr(step):
         if step < a.warmup:
             lr = a.lr * step / max(1, a.warmup)
@@ -321,12 +291,8 @@ def main():
         ⚠️ 只用前 256 张：全量 1455 张要 182 个 batch × ~0.6s ≈ 109s，
         每 500 步跑一次就是 ~27% 的额外开销。256 张足够看趋势。
 
-        2026-09-23：前向改走 ibe（可选核显）。ibe.sync 保证用的是最新权重；
-        噪声/时间步的生成方式与原来完全一致（同一个 gv、同一段代码），
-        所以 --infer-device cpu 与 dml 得到的 val 数值应当一致到 fp32 噪声级。
         """
         model.eval()
-        ibe.sync(model)          # 把最新训练权重灌进推理副本（cpu 模式下是空操作）
         gv = torch.Generator().manual_seed(12345)
         sel = va[:256]
         tot, cnt = 0.0, 0
@@ -336,7 +302,8 @@ def main():
             t = torch.randint(0, 1000, (x0.shape[0],), generator=gv)
             xt = ac[t].sqrt().view(-1, 1, 1, 1) * x0 + (1 - ac[t]).sqrt().view(-1, 1, 1, 1) * eps
             cc = COND[sel[s:s + a.batch]] if COND is not None else None
-            pred = ibe.forward(xt, t, cc)   # 已在 CPU 上；UNet 取 .sample / DiT 直接张量由后端处理
+            pred = model(xt, t, cc)
+            pred = pred.sample if hasattr(pred, 'sample') else pred
             # ★ 跨预测目标可比：v 目标下模型输出的是 v，先换算回 eps 再算 MSE。
             #   eps = sqrt(1-ac)*xt + sqrt(ac)*v   （与 x0 = sqrt(ac)*xt - sqrt(1-ac)*v 同源）
             #   这样 val 数值在 --pred eps 与 --pred v 之间可以直接比较。
@@ -418,7 +385,6 @@ def main():
                             beta_start=a.beta_start, beta_end=a.beta_end),
                os.path.join(a.out, 'ckpt_last.pt'))
     log.close()
-    ibe.close()
     print('[diff] done  mean_step=%.2fs' % (sum(ts) / max(1, len(ts))), flush=True)
     print(json.dumps(dict(params=npar, steps=a.steps, mean_step_s=sum(ts) / max(1, len(ts)),
                           first=losses[0], last=losses[-1], val=vl)))

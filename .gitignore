@@ -150,6 +150,9 @@ wandb/
 
 # ============================================================
 # 本地实验/会话产物（dev15 起不入库；本地文件保留）
+# GitHub 仓库只放产品 + 长期文档 + 可复现工具。
+# ============================================================
+
 # ------------------------------------------------------------
 # 为什么：GitHub 仓库只放「产品 + 长期文档 + 可复现工具」。
 # 会话总结、任务单、状态快照、一次性探针脚本与日志属于工作过程，
@@ -174,6 +177,7 @@ wandb/
 /bench_results/SESSION_SUMMARY_*.md
 /i5build/MORNING_HANDOFF.md
 
+
 # ---- 根目录一次性探针/日志（保留本地，不入库）----
 /*.ps1
 !/termux_adb_test.ps1
@@ -183,6 +187,10 @@ wandb/
 /*.txt
 !/Linux验证流程.txt
 !/预编译包说明.txt
+/*.c
+!/bench_kernel.c
+/*.bak
+
 /*.bak
 
 # ---- 根目录实验数据/cache ----
@@ -190,6 +198,12 @@ wandb/
 /_q3_concurrency.json
 /ab_muon*.json
 /termux_train_result.json
+/docs_cpu/
+/.ultralytics/
+/dist_*/
+*.failed_*
+*.failed
+
 
 # ---- 构建输出与失败尝试的备份 ----
 /dist_*/

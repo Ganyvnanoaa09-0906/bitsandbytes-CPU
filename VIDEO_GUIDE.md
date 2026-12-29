@@ -154,6 +154,14 @@ python scripts/train/train_diffusion.py --video_selftest --method animatediff_lo
 
 ### 2.4 已知缺口
 
+- **「学到动作了吗」：4-seed 剂量-响应判负（2026-12-19，TECH_REPORT A.190）。**
+  训练数据 `data_win_S128_T8.pt` 自己就比 base 静态：抽查 24 窗解码后 pixel MAD 均值 **6.06**（中位 6.45，
+  3.05–9.44），而 base AnimateDiff（DPM6/CFG7.5/128² 16 帧）是 **18.11** ⇒ 之前
+  「temporal LoRA 运动 −29% ⇒ 有害」用的「运动 ≥ base 90%」判据没有数据依据（那是在往数据方向走）。
+  按 latent 帧间差取 hi/lo 各 25%（86 窗，解码 pixel MAD 8.56 vs 3.86，2.2×），各训 temporal rank4 150 步 LoRA：
+  4 个 seed 的 hi−lo MAD = +1.63 / +0.71 / −0.82 / −2.16（均值 −0.16）⇒ **无剂量-响应，没学出动作**。
+  两个 LoRA 相对 base 都 −12% 左右 —— 只是通用的「动得少一点」，不是学会了子集的运动水平。
+  数据 `D:\work\video_mvp\data\data_win_S128_T8_{hi,lo}.pt`，run `runs\g3_*`。
 - `--lora_scope` **对 `animatediff_lora` 与 `svd_lora` 生效**。
     原先只在 `animatediff_lora` 上生效；原因不在 pattern 缺失 ——
     `scripts/lib/temporal_only_lora.py` 的 `TEMPORAL_PATTERNS` 本来就含 `r"temporal"`，

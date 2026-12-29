@@ -45,10 +45,12 @@
 # ---------------------------------------------------------------------------
 import os
 import platform as _platform
+import shutil
 import subprocess
 
 from setuptools import setup
 from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
+from setuptools.command.build_py import build_py as _build_py
 from setuptools.dist import Distribution
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -168,8 +170,28 @@ def _package_data():
     return ["libbitsandbytes*.so", "py.typed"]
 
 
+class BuildPyWithTools(_build_py):
+    """Copy the repo-root tools/ tree into bitsandbytes/tools inside the build
+    tree, so the wheel carries the NTFS recovery toolkit (sources + selftests).
+
+    tools/ is not importable library code: it is shipped as data, the same way
+    the sdist and the GitHub release zip present it, without polluting the
+    top-level namespace of site-packages.
+    """
+
+    def run(self):
+        super().run()
+        src = os.path.join(_HERE, "tools")
+        dst = os.path.join(self.build_lib, "bitsandbytes", "tools")
+        if not os.path.isdir(src):
+            raise RuntimeError("tools/ not found next to setup.py")
+        if os.path.isdir(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.obj"))
+
+
 setup(
     distclass=PureDistribution,
     package_data={"bitsandbytes": _package_data()},
-    cmdclass={"bdist_wheel": PlatformWheel},
+    cmdclass={"bdist_wheel": PlatformWheel, "build_py": BuildPyWithTools},
 )

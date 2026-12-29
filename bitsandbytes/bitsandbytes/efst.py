@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -541,6 +542,9 @@ def collect_expert_usage(
                     break
                 if forward_fn is not None:
                     forward_fn(batch)
+                elif isinstance(batch, Mapping):
+                    # HF 风格 batch（dict of tensors）→ model(**batch)；不用再写 lambda
+                    model(**batch)
                 else:
                     model(batch)
     finally:

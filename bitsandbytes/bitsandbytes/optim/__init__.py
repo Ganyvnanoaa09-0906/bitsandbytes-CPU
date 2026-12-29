@@ -24,3 +24,9 @@ from .sgd import SGD, SGD8bit, SGD32bit
 # 4-bit blockwise AdamW for CPU (this fork kernel; restored in 0.50.2.dev8).
 # State is ~1.03 bytes/param against 8 for fp32; scalar C kernel with torch fallback.
 from .adamw4bit import AdamW4bit  # noqa: F401
+
+# 4-bit blockwise optimizer families beyond AdamW (same generic kernel, optimizer_id dispatch).
+from .blockwise4bit import Lion4bit, SGD4bit, RMSprop4bit, Adagrad4bit, AdEMAMix4bit  # noqa: F401
+
+# Muon with a 4-bit blockwise momentum buffer (pure torch; Newton-Schulz on 2-D weights).
+from .muon4bit import Muon4bit  # noqa: F401

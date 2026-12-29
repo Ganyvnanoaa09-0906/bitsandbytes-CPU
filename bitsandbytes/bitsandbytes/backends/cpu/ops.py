@@ -172,9 +172,10 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
         if absmax.dtype != torch.float32:
             absmax = absmax.float()
 
-        if len(shape) == 1:
-            shape = (1, shape[0])
-
+        # The kernel views the input as a 2-D (m, n) matrix, with m == 1 for 1-D
+        # inputs. The output buffer keeps the caller-provided shape: the
+        # CUDA/default/MPS backends and the registered fake kernel all return
+        # exactly `shape`. (port of upstream #2048)
         m = prod(shape[:-1])
         n = shape[-1]
 
@@ -268,7 +269,9 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
                 from kernels import get_kernel
 
                 gemm_4bit_forward_kernel = get_kernel(
-                    "kernels-community/quantization-bitsandbytes", version=1
+                    "kernels-community/quantization-bitsandbytes",
+                    version=1,
+                    backend="cpu",
                 ).gemm_4bit_forward
         except Exception as exc:  # pragma: no cover - best effort fallback
             gemm_4bit_forward_kernel = None
