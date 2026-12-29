@@ -333,3 +333,39 @@ AR_OPT4=1，`gt1030/bench_step_breakdown.py`；CPU 同 ckpt/tokens/数据顺序/
   串行是 3.8× 墙钟、2T 2.3×。
 - 若指「同一批数据 CPU 干一部分、核显干其余」：那是 E2 微批拆分（6T 时 1.03×），CPU 只剩
   2T（83 GFLOPS）时份额更小、而每步 12.6 MB 的拆分搬运不变 → 只会更差。
+
+## 十九、让核显单干时 CPU 真的闲着：KMP_BLOCKTIME=0 / OMP_WAIT_POLICY=PASSIVE（2026-12-29）
+
+用户问「怎么让核显自己干活、CPU 闲着」。用 `time.process_time()`（全线程合计）测核显整模型 AR 步
+（`AR_OPT4=1`，30.5M，B=2 T=1024，dev18 分支）的 CPU 占用：
+
+| 阶段 | wall | CPU 秒 | 忙的核（均值） |
+|---|---|---|---|
+| fwd | 0.354 s | 0.938 | **2.65** |
+| bwd | 0.606 s | 0.070 | 0.12 |
+| opt | 0.068 s | 0.352 | **5.20** |
+| 整步 | 1.027 s | 1.359 | **1.32** |
+
+进程里有 16 个线程（psutil 前 6 个线程 user 时间 5.03/2.42/2.38/2.33/2.30/2.25 s，整轮 11 步）——
+**5 个 OpenMP worker 线程在空转**：torch（Intel OpenMP）默认 `KMP_BLOCKTIME=200 ms`，`embed()` 的
+`index_select` 等小 torch 操作触发并行区后，worker 线程 spin 等任务；真正的主机计算只有 ~0.1 s/步。
+
+关掉 spin 后（torch 仍 6 线程）：
+
+| 环境 | wall | CPU 秒/步 | 忙的核 | fwd/bwd/opt (s) |
+|---|---|---|---|---|
+| 默认 | 1.027 s | 1.359 | 1.32 | .354/.606/.068 |
+| **`KMP_BLOCKTIME=0`** | 1.044 s | **0.125** | **0.12** | .337/.628/.079 |
+| **`OMP_WAIT_POLICY=PASSIVE`** | 1.020 s | **0.125** | **0.12** | .327/.617/.076 |
+| torch 单线程 + `KMP_BLOCKTIME=0` | 1.052 s | 0.133 | 0.13 | .342/.632/.078 |
+
+- **步时不变**（1.02–1.05 s，噪声内）；省掉的是纯浪费的 spin → CPU 真闲着（87–88% 空闲），
+  少烧 ~1.2 个核的功耗，给核显留出头/温度余量；后台再放 1T 的轻活时也少一层干扰。
+- 剩下的 ~0.125 CPU 秒是真需要的主机侧工作：embed gather（~0.02 s）+ opt 里的 grad_norm/clip、
+  small 向量与 host embedding 的 AdamW（~0.05–0.08 s，opt 阶段 0.6 核 × 0.077 s 墙钟），
+  约占单核 12%，要进一步压可把 host embedding 的 AdamW/散列梯度搬到设备（预计再省 ~0.05 s/步）。
+- 用法（dev18 分支 `perf/igpu-opt4bit`）：
+  `$env:AR_OPT4='1'; $env:KMP_BLOCKTIME='0'; py -3.11 gt1030\ar_v2_train.py --ckpt <ckpt> --steps N --lr 5e-5 --out-dir <dir>`
+  （整模型核显训练入口；等价 benchmark：`gt1030\bench_step_breakdown.py`）。
+- 注意：这只是「核显单干」把 CPU 侧 spin 关掉；并发时 CPU 进程做的是真实计算（6T/3T/1T 仍按
+  §17/§18 的保留率），并不会因为关 spin 变成 >1×（纯算力探针真计算照样把 iGPU 拖到 65%）。
