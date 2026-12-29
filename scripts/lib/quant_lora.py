@@ -316,6 +316,55 @@ class _Q3DequantFn(torch.autograd.Function):
         return None, gs.reshape(scale.shape).to(scale.dtype), None, None, None
 
 
+class _Q3TrainLinearFn(torch.autograd.Function):
+    """q3 (LSQ, ste_mode=None) linear: dequantise in fwd and bwd, analytic scale gradient.
+
+    F.linear(x, self._dequant(), bias) makes autograd retain the fp32 dequantised weight of
+    every layer for dX (4 B/param per layer; Qwen3-8B ~28 GB -> OOM).  This saves only
+    x / wq / scale and rebuilds the weight in backward.
+    """
+
+    @staticmethod
+    def forward(ctx, x, wq, scale, bias, block, out_f, in_f):
+        from bitsandbytes import q3bit
+        n = out_f * in_f
+        codes = q3bit.unpack_3bit(wq, block).reshape(-1)[:n].float()
+        am = scale.reshape(-1).repeat_interleave(block)[:n]
+        w = (codes * (am / 3.5) - am).reshape(out_f, in_f)
+        y = x @ w.t()
+        if bias is not None:
+            y = y + bias
+        ctx.save_for_backward(x, wq, scale)
+        ctx.block = block
+        ctx.out_f = out_f
+        ctx.in_f = in_f
+        ctx.has_bias = bias is not None
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        from bitsandbytes import q3bit
+        x, wq, scale = ctx.saved_tensors
+        n = ctx.out_f * ctx.in_f
+        b = ctx.block
+        nb = int(scale.numel())
+        codes = q3bit.unpack_3bit(wq, b).reshape(-1)[:n].float()
+        am = scale.reshape(-1).repeat_interleave(b)[:n]
+        w = (codes * (am / 3.5) - am).reshape(ctx.out_f, ctx.in_f)
+        dy2 = dy.reshape(-1, ctx.out_f)
+        x2 = x.reshape(-1, ctx.in_f)
+        gx = (dy2 @ w).reshape(x.shape)
+        gw = dy2.t() @ x2
+        m = nb * b
+        if m > n:
+            codes = torch.cat([codes, codes.new_zeros(m - n)])
+            gw = torch.cat([gw.reshape(-1), gw.new_zeros(m - n)])
+        coeff = codes.view(nb, b) / 3.5 - 1.0
+        gs = (gw.view(nb, b) * coeff).sum(dim=1).reshape(scale.shape).to(scale.dtype)
+        gb = dy2.sum(dim=0) if ctx.has_bias else None
+        return gx, None, gs, gb, None, None, None
+
+
 class _Q3SteFn(torch.autograd.Function):
     """latent 影子 → q3 量化码字 → 反量化；STE 反向（真实大模型省内存）。
 
@@ -562,6 +611,10 @@ class QuantLinearTrainable(nn.Module):
             if torch.is_grad_enabled() and w.requires_grad:
                 w.register_hook(self._gw_hook)
             return F.linear(x, w, self.bias)
+        if self.quant_dtype in ("q3", "q3bit"):
+            return _Q3TrainLinearFn.apply(x, self.wq, self.scale, self.bias,
+                                          self.blocksize, self.out_features,
+                                          self.in_features)
         return F.linear(x, self._dequant(), self.bias)
 
     def quant_weight_bytes(self) -> int:
