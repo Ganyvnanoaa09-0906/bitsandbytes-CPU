@@ -369,3 +369,20 @@ AR_OPT4=1，`gt1030/bench_step_breakdown.py`；CPU 同 ckpt/tokens/数据顺序/
   （整模型核显训练入口；等价 benchmark：`gt1030\bench_step_breakdown.py`）。
 - 注意：这只是「核显单干」把 CPU 侧 spin 关掉；并发时 CPU 进程做的是真实计算（6T/3T/1T 仍按
   §17/§18 的保留率），并不会因为关 spin 变成 >1×（纯算力探针真计算照样把 iGPU 拖到 65%）。
+
+**实测跑通（2026-12-29 13:52，dev18 分支 worktree `D:\work\wt-opencl-opt4`）**：
+`gt1030/ar_v2_train.py --ckpt F:\weibo_cos\_from76000\ckpt_76400.pt --steps 24 --lr 5e-7
+--save-every 0 --out-dir F:\weibo_cos\ar_run_igpu_kmp`（env: `AR_OPT4=1 KMP_BLOCKTIME=0
+AR_DYN_SCALE=1 AR_DYN_INIT=1024 AR_ARENA_MB=3100`）
+
+- 结果：**24 步全部可用**（grad_norm 5.5–7.8，无溢出、无 SKIP），中位 **1.127 s/步**（1817 tok/s）；
+  12 步那轮中位 1.156 s/步。loss 随 batch 波动（3.56 → 5.00），并非单调——单步 lr 5e-7 下正常。
+- 进程级 CPU：**0.17 个核**（`Get-Process .CPU` 6.01 s 墙钟内 1.00 CPU-s；step 探针 0.12 核；
+  默认未设 `KMP_BLOCKTIME` 时 1.32 核）→ CPU 真闲着了。系统级 `\Processor(_Total)` 采样会混入
+  DSH harness / 系统噪声，别拿它当核显进程的 CPU。
+- 导出：`F:\weibo_cos\ar_run_igpu_kmp\ckpt_last.pt`（116.4 MB）。
+- ⚠️ `gt1030/ar_v2_train.py` 第 16 行 `sys.path.insert(0, r'D:\work\bitsandbytes-CPU')` 会压过
+  worktree 的 `gt1030`：直接跑会导入**主仓旧版** `ar_v2_multi`（无 AR_OPT4）。本次用 launcher
+  `D:\work\_igpu_train\_run_igpu_train.py` 预导入 dev18 的 `gt1030.ar_v2_multi/export/optstate`
+  再 `runpy` 执行 `ar_v2_train.py`；要长期用建议把那一行改成
+  `os.path.dirname(os.path.dirname(os.path.abspath(__file__)))`。
