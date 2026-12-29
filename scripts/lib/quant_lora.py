@@ -359,8 +359,21 @@ class _Q3TrainLinearFn(torch.autograd.Function):
             wv = torch.cat([wv, wv.new_zeros(m - n)])
             gwv = torch.cat([gwv, gwv.new_zeros(m - n)])
         prod = (gwv.view(nb, b) * wv.view(nb, b)).sum(dim=1)
-        am = scale.reshape(-1).float().clamp_min(1e-30)
-        gs = (prod / am).reshape(scale.shape).to(scale.dtype)
+        # signed division (scale may be negative after an AdamW step -- w = am*(code/3.5-1)
+        # is linear in am, so dw/dam = w/am holds for any sign); am == 0 -> 0
+        am = scale.reshape(-1).float()
+        nz = am != 0
+        gsf = torch.where(nz, prod / torch.where(nz, am, torch.ones_like(am)),
+                          torch.zeros_like(prod))
+        if bool((~nz).any()):
+            # am == 0: w/am gives nothing; fall back to the code formula for those blocks
+            codes = q3bit.unpack_3bit(wq, b).reshape(-1)[:n].float()
+            if m > n:
+                codes = torch.cat([codes, codes.new_zeros(m - n)])
+            coeff = codes.view(nb, b) / 3.5 - 1.0
+            gs_zero = (gwv.view(nb, b) * coeff).sum(dim=1)
+            gsf = torch.where(nz, gsf, gs_zero)
+        gs = gsf.reshape(scale.shape).to(scale.dtype)
         gb = dy2.sum(dim=0) if ctx.has_bias else None
         return gx, None, gs, gb, None, None, None
 
