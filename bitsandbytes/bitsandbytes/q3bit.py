@@ -373,6 +373,30 @@ def gemm_3bit_transposed(dy: torch.Tensor, packed: torch.Tensor, absmax: torch.T
 # ---------------------------------------------------------------------------
 # module: frozen 3-bit base + trainable LoRA
 # ---------------------------------------------------------------------------
+class _Q3BaseLinearFn(torch.autograd.Function):
+    """Base (frozen) q3 linear for LoRA training without retaining the dequantised
+    fp32 weight for backward: only packed/absmax are saved, and the weight is rebuilt
+    in backward. Keeping ``w`` saved (what F.linear(x, w, bias) does) costs 4 B/param
+    per layer -- fatal for multi-B models (Qwen3-8B would save ~30 GB)."""
+
+    @staticmethod
+    def forward(ctx, x2, packed, absmax, bias, out_f, in_f, block):
+        w = dequantize_3bit(packed, absmax, (out_f, in_f), block=block).to(x2.dtype)
+        y = F.linear(x2, w, bias)
+        ctx.save_for_backward(packed, absmax)
+        ctx.out_f = out_f
+        ctx.in_f = in_f
+        ctx.block = block
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        packed, absmax = ctx.saved_tensors
+        w = dequantize_3bit(packed, absmax, (ctx.out_f, ctx.in_f),
+                            block=ctx.block).to(dy.dtype)
+        return (dy @ w), None, None, None, None, None, None
+
+
 class QuantLinear3bit(nn.Module):
     """A frozen 3-bit ``nn.Linear`` replacement with trainable LoRA adapters.
 
@@ -440,10 +464,10 @@ class QuantLinear3bit(nn.Module):
         x2 = x.reshape(-1, self.in_features)
         base: torch.Tensor
         if torch.is_grad_enabled():
-            # dequantise once (native kernel when available) then let autograd compute
-            # the input gradient through the frozen weight.
-            w = self.weight().to(x.dtype)
-            base = F.linear(x2, w, self.bias)
+            # dequantise in forward and again in backward; saving the fp32 weight for
+            # backward would cost 4 B/param per layer (OOM for multi-B models).
+            base = _Q3BaseLinearFn.apply(x2, self.packed, self.absmax, self.bias,
+                                         self.out_features, self.in_features, self.block)
         elif self.in_features % self.block == 0:
             base = gemm_3bit(x2, self.packed, self.absmax, block=self.block)
             if self.bias is not None:
