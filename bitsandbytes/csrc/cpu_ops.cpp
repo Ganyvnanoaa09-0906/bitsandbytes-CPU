@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -2328,6 +2329,95 @@ static void avx2_gemv_4bit_inference_v3_f32(
     }
 }
 
+// ---- v4 (2026-12-30): M == 1, integer dot (7-bit activation x 7-bit NF4 levels) ----
+// v3 is bound by decode instructions (8 pshufb + 16 unpack + 8 mul + 8 fma per 64
+// weights, ~7.7 GB/s effective).  v4 quantises the activation to signed 7-bit per
+// 64-block, maps the 16 levels through a byte LUT, and computes the block dot with
+// vpmaddubsw + vpmaddwd.  LUT-128 in [-127,127], q in [-63,63] => a pair sum is
+// <= 2*255*63 = 32130 < 32767 (no int16 saturation).  Per-layer relative RMS error
+// vs fp32 (random data): ~1.2-1.5%.
+static void avx2_gemv_4bit_inference_v4_f32(
+    const float* A, const unsigned char* B, const float* absmax, float* out,
+    long long N, long long K, long long ldb, long long ldc, long long blocksize,
+    const float* lut
+) {
+    (void)ldc;
+    const int nb = (int)(K >> 6);
+    std::vector<int8_t> aq((size_t)nb * 64);
+    std::vector<float> sbuf(nb), cbuf(nb);
+    int8_t* aqp = aq.data();
+    for (int b = 0; b < nb; ++b) {
+        const float* a = A + (size_t)b * 64;
+        float amax = 0.f;
+        for (int i = 0; i < 64; ++i) {
+            const float v = std::fabs(a[i]);
+            if (v > amax) amax = v;
+        }
+        const float inv = amax > 0.f ? 63.f / amax : 0.f;
+        const float s = amax > 0.f ? amax / 63.f : 0.f;
+        int32_t sq = 0;
+        int8_t* dst = aqp + (size_t)b * 64;
+        // Scrambled layout matching _mm256_unpacklo/hi_epi8(hi, lo) per 128-bit lane:
+        // bytes [0..15]=A[0..15], [16..31]=A[32..47], [32..47]=A[16..31], [48..63]=A[48..63]
+        for (int h = 0; h < 2; ++h) {
+            const int s0 = h ? 16 : 0, d0 = h ? 32 : 0;
+            const int s1 = h ? 48 : 32, d1 = h ? 48 : 16;
+            for (int i = 0; i < 16; ++i) {
+                long v = std::lrintf(a[s0 + i] * inv);
+                if (v > 63) v = 63; if (v < -63) v = -63;
+                dst[d0 + i] = (int8_t)v; sq += (int32_t)v;
+                long v2 = std::lrintf(a[s1 + i] * inv);
+                if (v2 > 63) v2 = 63; if (v2 < -63) v2 = -63;
+                dst[d1 + i] = (int8_t)v2; sq += (int32_t)v2;
+            }
+        }
+        // q ~ A/(amax/63); LUT-128 ~ level*127
+        //   s_w * level * A = s_w * (amax/63) * q * (LUT-128)/127
+        const float f = 1.f / 127.f;
+        sbuf[b] = s * f;
+        cbuf[b] = 128.f * (float)sq * s * f;
+    }
+    alignas(16) uint8_t wl[16];
+    for (int i = 0; i < 16; ++i) {
+        long v = std::lrintf(lut[i] * 127.f) + 128;
+        if (v < 0) v = 0; if (v > 255) v = 255;
+        wl[i] = (uint8_t)v;
+    }
+    const __m256i tbl = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)wl));
+    const __m256i mask4 = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    BNB_OMP_PARALLEL_FOR
+    for (long long n = 0; n < N; ++n) {
+        const unsigned char* wrow = B + n * ldb;
+        const float* srow = absmax + n * nb;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        float accs0 = 0.f, accs1 = 0.f;
+        for (int b = 0; b < nb; ++b) {
+            const __m256i raw = _mm256_loadu_si256((const __m256i*)(wrow + (size_t)b * 32));
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask4);
+            const __m256i lo = _mm256_and_si256(raw, mask4);
+            const __m256i q0 = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi8(hi, lo));
+            const __m256i q1 = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi8(hi, lo));
+            const __m256i a0 = _mm256_loadu_si256((const __m256i*)(aqp + (size_t)b * 64));
+            const __m256i a1 = _mm256_loadu_si256((const __m256i*)(aqp + (size_t)b * 64 + 32));
+            const __m256i t0 = _mm256_maddubs_epi16(q0, a0);
+            const __m256i t1 = _mm256_maddubs_epi16(q1, a1);
+            const __m256i s = _mm256_add_epi32(_mm256_madd_epi16(t0, ones),
+                                               _mm256_madd_epi16(t1, ones));
+            const float sw = srow[b];
+            const __m256 f = _mm256_cvtepi32_ps(s);
+            if (b & 1) {
+                acc1 = _mm256_fmadd_ps(f, _mm256_set1_ps(sw * sbuf[b]), acc1);
+                accs1 = std::fmaf(-sw, cbuf[b], accs1);
+            } else {
+                acc0 = _mm256_fmadd_ps(f, _mm256_set1_ps(sw * sbuf[b]), acc0);
+                accs0 = std::fmaf(-sw, cbuf[b], accs0);
+            }
+        }
+        out[n] = avx2_hsum(_mm256_add_ps(acc0, acc1)) + (accs0 + accs1);
+    }
+}
+
 #if defined(__GNUC__)
 #pragma GCC pop_options
 #endif
@@ -2382,8 +2472,18 @@ void gemv_4bit_inference_cpu_impl(
         if constexpr (std::is_same<T, float>::value) {
             if (M == 1 && blocksize == 64 && K % 64 == 0 && N > 0 && lda == K) {
                 const float* lut = (data_type == FP4) ? fp4_lut : nf4_lut;
-                avx2_gemv_4bit_inference_v3_f32(A, B, absmax, out, N, K, ldb, ldc,
-                                                blocksize, lut);
+                // opt-in while being validated on real models
+                static const bool use_v4 = []() {
+                    const char* e = std::getenv("BNB_NF4_M1_V4");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+                if (use_v4) {
+                    avx2_gemv_4bit_inference_v4_f32(A, B, absmax, out, N, K, ldb, ldc,
+                                                    blocksize, lut);
+                } else {
+                    avx2_gemv_4bit_inference_v3_f32(A, B, absmax, out, N, K, ldb, ldc,
+                                                    blocksize, lut);
+                }
                 return;
             }
         }
