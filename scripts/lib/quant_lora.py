@@ -327,8 +327,16 @@ class _Q3TrainLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, wq, scale, bias, block, out_f, in_f):
         from bitsandbytes import q3bit
-        w = q3bit.dequantize_3bit(wq, scale.reshape(-1), (out_f, in_f), block=block)
-        y = x @ w.t()
+        lead = x.shape[:-1]
+        x2 = x.reshape(-1, in_f)
+        if in_f <= 4096 and q3bit.native_available():
+            # fused dequant+GEMM, no fp32 weight materialisation (native kernel is faster
+            # for K=in_f<=4096; for down_proj K=12288 the torch path wins)
+            y = q3bit.gemm_3bit(x2.contiguous(), wq, scale.reshape(-1), block=block)
+            y = y.reshape(*lead, out_f)
+        else:
+            w = q3bit.dequantize_3bit(wq, scale.reshape(-1), (out_f, in_f), block=block)
+            y = x @ w.t()
         if bias is not None:
             y = y + bias
         ctx.save_for_backward(x, wq, scale)

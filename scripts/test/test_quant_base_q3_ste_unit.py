@@ -41,7 +41,11 @@ def test_latent():
     up = torch.randn_like(y2)
     (y2 * up).sum().backward()
     (yr * up).sum().backward()
-    assert float((y2 - yr).abs().max().detach()) == 0.0, "latent 前向应等于 dequant"
+    # latent 路径是 dequant + F.linear；普通 q3 路径在 in<=4096 时走原生融合 gemm_3bit
+    # （不物化 fp32 权重）-- 数学相同，仅 fp32 累加顺序不同 -> 舍入级差异
+    _d = float((y2 - yr).abs().max().detach())
+    _s = max(1.0, float(y2.abs().max().detach()))
+    assert _d <= 2e-5 * _s, "latent 前向应等于 dequant（fp32 舍入级，max|Δ|=%.3g）" % _d
     w = qr._dequant().detach().requires_grad_(True)
     y_ref = F.linear(x, w, qr.bias)
     (y_ref * up).sum().backward()
