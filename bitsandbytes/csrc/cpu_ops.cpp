@@ -2418,6 +2418,88 @@ static void avx2_gemv_4bit_inference_v4_f32(
     }
 }
 
+// ---- v5 (2026-12-30): M == 1, 16-bit exact-ish integer dot ----
+// Weight LUT int16 = round(level*4095) (Q12), activation int16 = round(A*32767/amax)
+// (Q15), vpmaddwd + vpaddd.  Lane sums 8 products: 8*4095*32767 = 1.07e9 < 2^31
+// (no overflow).  Per-layer rel RMS vs fp32: ~1e-4 (vs 1.2e-2 for v4).
+static void avx2_gemv_4bit_inference_v5_f32(
+    const float* A, const unsigned char* B, const float* absmax, float* out,
+    long long N, long long K, long long ldb, long long ldc, long long blocksize,
+    const float* lut
+) {
+    (void)ldc; (void)blocksize;
+    const int nb = (int)(K >> 6);
+    std::vector<int16_t> act((size_t)nb * 64);
+    std::vector<float> sbuf(nb);
+    for (int b = 0; b < nb; ++b) {
+        const float* a = A + (size_t)b * 64;
+        float amax = 0.f;
+        for (int i = 0; i < 64; ++i) { float v = std::fabs(a[i]); if (v > amax) amax = v; }
+        const float inv = amax > 0.f ? 32767.f / amax : 0.f;
+        sbuf[b] = (amax > 0.f ? amax / 32767.f : 0.f) / 4095.f;
+        int16_t* dst = act.data() + (size_t)b * 64;
+        // scrambled layout matching the int16 unpack order:
+        // w0=[0..7|32..39], w1=[8..15|40..47], w2=[16..23|48..55], w3=[24..31|56..63]
+        static const int lomap[4] = {0, 32, 8, 40};
+        for (int j = 0; j < 4; ++j) {
+            const int base = 16 * j;
+            const int dlo = lomap[j], dhi = dlo + 16;
+            for (int m = 0; m < 8; ++m) {
+                long v = std::lrintf(a[base + m] * inv);
+                if (v > 32767) v = 32767; if (v < -32767) v = -32767;
+                dst[dlo + m] = (int16_t)v;
+                long v2 = std::lrintf(a[base + 8 + m] * inv);
+                if (v2 > 32767) v2 = 32767; if (v2 < -32767) v2 = -32767;
+                dst[dhi + m] = (int16_t)v2;
+            }
+        }
+    }
+    alignas(16) uint8_t wlo8[16], whi8[16];
+    for (int i = 0; i < 16; ++i) {
+        long v = std::lrintf(lut[i] * 4095.f);
+        if (v > 4095) v = 4095; if (v < -4095) v = -4095;
+        const uint16_t uv = (uint16_t)(int16_t)v;
+        wlo8[i] = (uint8_t)(uv & 0xFF); whi8[i] = (uint8_t)(uv >> 8);
+    }
+    const __m256i tbl_lo = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)wlo8));
+    const __m256i tbl_hi = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)whi8));
+    const __m256i mask4 = _mm256_set1_epi8(0x0F);
+    BNB_OMP_PARALLEL_FOR
+    for (long long n = 0; n < N; ++n) {
+        const unsigned char* wrow = B + n * ldb;
+        const float* srow = absmax + n * nb;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        for (int b = 0; b < nb; ++b) {
+            const __m256i raw = _mm256_loadu_si256((const __m256i*)(wrow + (size_t)b * 32));
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask4);
+            const __m256i lo = _mm256_and_si256(raw, mask4);
+            const __m256i c0 = _mm256_unpacklo_epi8(hi, lo);
+            const __m256i c1 = _mm256_unpackhi_epi8(hi, lo);
+            const __m256i t0l = _mm256_shuffle_epi8(tbl_lo, c0);
+            const __m256i t0h = _mm256_shuffle_epi8(tbl_hi, c0);
+            const __m256i t1l = _mm256_shuffle_epi8(tbl_lo, c1);
+            const __m256i t1h = _mm256_shuffle_epi8(tbl_hi, c1);
+            const __m256i w0 = _mm256_unpacklo_epi8(t0l, t0h);
+            const __m256i w1 = _mm256_unpackhi_epi8(t0l, t0h);
+            const __m256i w2 = _mm256_unpacklo_epi8(t1l, t1h);
+            const __m256i w3 = _mm256_unpackhi_epi8(t1l, t1h);
+            const int16_t* ab = act.data() + (size_t)b * 64;
+            const __m256i a0 = _mm256_loadu_si256((const __m256i*)(ab + 0));
+            const __m256i a1 = _mm256_loadu_si256((const __m256i*)(ab + 16));
+            const __m256i a2 = _mm256_loadu_si256((const __m256i*)(ab + 32));
+            const __m256i a3 = _mm256_loadu_si256((const __m256i*)(ab + 48));
+            const __m256i s = _mm256_add_epi32(
+                _mm256_add_epi32(_mm256_madd_epi16(w0, a0), _mm256_madd_epi16(w1, a1)),
+                _mm256_add_epi32(_mm256_madd_epi16(w2, a2), _mm256_madd_epi16(w3, a3)));
+            const float scale = srow[b] * sbuf[b];
+            const __m256 f = _mm256_cvtepi32_ps(s);
+            if (b & 1) acc1 = _mm256_fmadd_ps(f, _mm256_set1_ps(scale), acc1);
+            else acc0 = _mm256_fmadd_ps(f, _mm256_set1_ps(scale), acc0);
+        }
+        out[n] = avx2_hsum(_mm256_add_ps(acc0, acc1));
+    }
+}
+
 #if defined(__GNUC__)
 #pragma GCC pop_options
 #endif
@@ -2472,13 +2554,18 @@ void gemv_4bit_inference_cpu_impl(
         if constexpr (std::is_same<T, float>::value) {
             if (M == 1 && blocksize == 64 && K % 64 == 0 && N > 0 && lda == K) {
                 const float* lut = (data_type == FP4) ? fp4_lut : nf4_lut;
-                // opt-in while being validated on real models
-                static const bool use_v4 = []() {
-                    const char* e = std::getenv("BNB_NF4_M1_V4");
-                    return e != nullptr && e[0] != '\0' && e[0] != '0';
-                }();
-                if (use_v4) {
+                // opt-in while being validated on real models; read the env each call so a
+                // single loaded model can A/B the kernels (getenv is ~0.1 us vs ms per layer).
+                int m1_mode = 3;
+                const char* e4 = std::getenv("BNB_NF4_M1_V4");
+                if (e4 != nullptr && e4[0] != '\0' && e4[0] != '0') m1_mode = 4;
+                const char* e5 = std::getenv("BNB_NF4_M1_V5");
+                if (e5 != nullptr && e5[0] != '\0' && e5[0] != '0') m1_mode = 5;
+                if (m1_mode == 4) {
                     avx2_gemv_4bit_inference_v4_f32(A, B, absmax, out, N, K, ldb, ldc,
+                                                    blocksize, lut);
+                } else if (m1_mode == 5) {
+                    avx2_gemv_4bit_inference_v5_f32(A, B, absmax, out, N, K, ldb, ldc,
                                                     blocksize, lut);
                 } else {
                     avx2_gemv_4bit_inference_v3_f32(A, B, absmax, out, N, K, ldb, ldc,
