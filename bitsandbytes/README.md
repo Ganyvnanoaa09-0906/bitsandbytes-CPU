@@ -5,12 +5,38 @@
 > toolkit and no driver** — just an AVX2 x86-64 CPU (or ARM64 NEON), the CPU build of PyTorch,
 > and 12–16 GB of RAM.
 
-**Version: `0.50.2.dev15`** · import name is unchanged (`import bitsandbytes as bnb`) · MIT.
+**Version: `0.50.2.dev17`** · import name is unchanged (`import bitsandbytes as bnb`) · MIT.
 
 What the CPU backend provides: 8-bit blockwise optimizers (≈2.3 bytes of state per parameter
 instead of 8; the 4-bit optimizer ≈1.03), 4/8-bit layers that run on CPU tensors, the fused
 Gated DeltaNet kernel for Qwen3-Next / Qwen3.5 linear attention, fused `gemm_8bit`, fused
 RMSNorm/SwiGLU (with NT-store fast paths for large outputs), an SSD cold-memory balancer, and a CPU training/concurrency toolbox.
+
+## What's new in `0.50.2.dev17`
+
+**q3 training fits 15 GB and is ~1.5× faster; 4-bit optimizer expansion; CPU video on Wan/TurboWan.**
+
+- **q3 training, memory-lean autograd**: `_Q3BaseLinearFn` (q3bit LoRA) and `_Q3TrainLinearFn`
+  (quant_base LSQ) save only x/wq/scale and recompute the dequant in backward. Qwen3-8B q3bit LoRA:
+  peak 9.2 GB, 41 s/step; q3 full-param fits 15 GB. Backward uses native `q3bit.dequantize_3bit` with
+  analytic scale gradient `dw/dam = w/am` (now correct for negative scales too); forward uses fused
+  native `gemm_3bit` for in<=4096 (step 657 → 375 s, then 54 → 46 s).
+- **4-bit optimizers**: `optim_bits=4` on all unified `bnb.optim` families, blocksize 64–1024,
+  bf16/fp16 parameters, foreach multi-tensor path, unsigned 16-level second-moment map (~12% better
+  relL2; **old 4-bit optimizer state dicts are incompatible**). Fix: the 4-bit AdEMAMix AVX2 vector
+  path now honours `alpha` and the slow EMA (previously it applied the plain Adam update).
+- **2-bit weights**: σ-Lloyd–Max block quantiser (RMS σ scale + Gaussian Lloyd–Max levels) and SD1.5
+  mixed precision — FFN 2-bit works; attention 4-bit + FFN 2-bit works (attention-only 2-bit and
+  all-linear 2-bit break). Script level; see the changelog and `bench_results/2bit_lm.md`.
+- **CPU 4-bit M=1 GEMV**: opt-in v4 (7-bit per-64 activation × byte-LUT integer dot) and v5
+  (Q12 weight LUT × Q15 activation, vpmaddwd) kernels via `BNB_NF4_M1_V4=1` / `BNB_NF4_M1_V5=1`;
+  default remains v3 (A/B differences were within noise end-to-end).
+- **Video on CPU (experimental)**: Wan2.1-1.3B NF4 base with real-data flow-matching LoRA (120 steps
+  loss 0.550 → 0.320), TurboWan2.1-1.3B-480P 4-step rCM on CPU (480p 5 s / 81 frames: sampling
+  ~4700–4850 s + fresh-process VAE decode ~1355 s ≈ 1h44m, coherent video), Wan VAE
+  `post_quant_conv` fix. See `VIDEO_GUIDE.md`.
+- **dev16 recap**: iGPU resident-step re-measure (2.47× single layer), q3/q2 trainable LSQ path,
+  4-bit optimizer families (Lion/SGD/RMSprop/Adagrad/AdEMAMix/Muon4bit), OOBE, DirectML removal.
 
 ## What's new in `0.50.2.dev15`
 

@@ -1,4 +1,4 @@
-## v0.50.2.dev17 (unreleased) — 2-bit σ-Lloyd–Max weights + mixed precision; 4-bit optimizer expansion
+## v0.50.2.dev17 (2027-01-01) — 2-bit σ-Lloyd–Max weights + mixed precision; 4-bit optimizer expansion; q3 training memory-lean; CPU 4-bit GEMV; Wan/TurboWan video
 
 **2-bit weights: σ-Lloyd–Max quantiser + SD1.5 mixed precision** (script level, not in the wheel)
 
@@ -18,7 +18,7 @@
 
 - `optim_bits=4` for the unified `bnb.optim` classes across all CPU families
   (AdamW/Adam, Lion, RMSprop, Adagrad, AdEMAMix, LAMB/LARS); state 1.031 B/param.
-- AdamW4bit handles bf16/fp16 parameters (float64 is refused).
+- AdamW4bit handles bf16/fp16 parameters.
 - foreach C multi-tensor entry: 1000×1024 params 15.0 → 7.0 ms local (cloud A/B 1.18× over
   per-parameter); dropping 6 ctypes.cast per parameter took 15.0 → 9.7 ms first.
 - configurable blocksize 64/128/256/512/1024 (`AdamW4bit(blocksize=...)`), state 1.125→1.008 B/param.
@@ -52,6 +52,45 @@
   memory. → Use LSQ on pretrained models; codes modes are for from-scratch training.
 - Tests/docs: `test_quant_base_q3_ste_unit.py`, `test_quant_base_q3_ste_train.py`, `q3_ste_matrix.py`,
   `test_q3_fullparam_real.py`, `q3_fullparam_scan.py`; `Q3_FULLPARAM_STE_TEST.md`, `Q3BIT_STABLE.md §9`.
+
+**q3 training stability and speed (post-freeze follow-ups)**
+
+- memory-lean autograd: `_Q3BaseLinearFn` (q3bit LoRA) and `_Q3TrainLinearFn` (quant_base LSQ) no longer
+  save the dequantised fp32 weight for backward; they save only x/wq/scale and recompute the dequant in
+  backward. Qwen3-8B q3bit LoRA: peak 9.2 GB, 41 s/step; q3 full-param now fits 15 GB.
+- LSQ backward uses native `q3bit.dequantize_3bit` + analytic scale gradient `dw/dam = w/am`
+  (Qwen3-8B full-param step 657 → 375 s); forward uses fused native `gemm_3bit` for in<=4096
+  (8B 54 → 46 s/step, no fp32 weight materialisation).
+- fix signed scale gradient: `w = am*(code/3.5 - 1)` is linear in `am`, so `dw/dam = w/am` for any sign;
+  fall back to the code formula at `am == 0` (the old `clamp_min` broke negative am and could give NaN).
+- q3bit GEMM: OpenMP thread pool + thread_local scratch, 4-accumulator dot + register-blocked transposed
+  GEMM; ctypes-only GEMM smoke test. CPU fp16-weight GEMV wired to Python as `functional.gemv_fp16w`
+  (with W dtype/rank/K validation); AVX2 one-state/two-state 4-bit optimizer kernels; AVX2 kernels drop
+  their shape-guard scalar fallbacks; ARM64/gcc compile fixes.
+- 4-bit AdEMAMix AVX2 fix (`1543bb75`): the 2-state vector path computed the plain Adam update and
+  ignored `alpha` and the slow EMA `s3` (only the scalar tail was right). New regression test
+  `test_optimizer_4bit_ademamix_avx2.py`; bf16 tolerance allows MSVC `/fp:fast` FMA-contraction
+  boundary flips (500-step rel_rms plateaus 3.6e-3, state codes converge, no NaN; fp32 stays strict).
+- CPU 4-bit M=1 GEMV: opt-in v4 (7-bit per-64 activation × byte-LUT integer dot; 1.05–2.1× per layer,
+  ~10% end-to-end decode; per-layer rel RMS 1.2–1.5%) and v5 (Q12 weight LUT × Q15 activation,
+  vpmaddwd; 1.6–1.8× on L3-friendly shapes; rel RMS ~1e-4) via `BNB_NF4_M1_V4=1` /
+  `BNB_NF4_M1_V5=1`. Default stays v3 (A/B: v3 0.2946 / v4 0.2881 / v5 0.3090 s/token, within noise);
+  kernel env is read per call for same-process A/B.
+
+**Video on CPU: Wan2.1 / TurboWan (experimental, script level)**
+
+- NF4 4-bit Wan2.1-1.3B base: CPU smoke of LoRA + AdamW4bit; real-data flow-matching LoRA steps
+  (120 steps loss 0.550 → 0.320, 8-step MAE 4.51); save the LoRA adapter and compare sampling on/off
+  (same seed); Wan2.1 VAE decoder `post_quant_conv` fix (the missing load made outputs blurry).
+- TurboWan2.1-1.3B-480P 4-step rCM on CPU (NF4 base, no CFG): 480p 9f in 443 s; 5 s (81 frames)
+  sampling 4703–4847 s + fresh-process VAE decode 1353–1357 s ≈ 1h44m → coherent elf video; seed
+  stability over 3 seeds (content ok, style/motion vary); decode split from sampling (`SKIP_DECODE`,
+  `wan_decode_latent.py`); 81f at 256² 1788.7 s (quality degrades at 256²). See `VIDEO_GUIDE.md`.
+
+**Concurrency measurement (dev17, docs)**: independent-step CPU+iGPU measured 0.82–0.91× of iGPU alone —
+CPU compute (not memory bandwidth) is the interference source (shared power budget); setting
+`KMP_BLOCKTIME=0` / `OMP_WAIT_POLICY=PASSIVE` keeps CPU at ~0.12–0.17 cores during iGPU steps;
+whole-model iGPU training smoke: 24 steps, median 1.127 s/step.
 
 ## v0.50.2.dev16 — the iGPU resident step, re-measured and made 1.6x faster (2026-12-13)
 
@@ -964,4 +1003,3 @@ Features:
 - **Android/Termux is a supported target, verified on real hardware**: `bash build_termux.sh --selftest` passes first try on a HUAWEI nova 5i Pro (Kirin 810 / Android 10 / Termux / clang 21.1.8) - `.so` 1.2 MB, 24 CPU symbols, C self-test **9/9** (3-bit dequant and both fused 3-bit GEMM paths included). The self-test grew from 5 to 9 checks, matching `build_linux.sh`: nothing is trimmed or stubbed out on Android.
 - **Two Python-side constraints are now stated in the script footer**: (1) Termux has no official aarch64 torch wheel (community port 2.11.0 works); (2) `build_termux.sh` links libomp statically while PyTorch ships its own OpenMP, so loading both in one process aborts with `Error #15` - use separate processes, and never use `KMP_DUPLICATE_LIB_OK=TRUE` for correctness tests.
 - **Cross-machine Rivet is deliberately unreleased** (pipeline stage transport; previously "CPU NVLink"): the two-machine experiment works (1.67x throughput) but ships only after longer validation; nothing in this release depends on it.
-

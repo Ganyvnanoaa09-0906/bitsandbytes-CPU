@@ -9,11 +9,13 @@ The fast path is pure CPU (fp32 + oneDNN + fused bnb kernels); the experimental 
 (`gt1030/`, OpenCL/CLBlast) and other offload experiments are kept for the record — they only
 pay off in narrow workloads (see the technical report for the measured pros and cons).
 
-**PyPI: [`bitsandbytes-cpu-fork`](https://pypi.org/project/bitsandbytes-cpu-fork/) · latest published
-release `0.50.2.dev14`; this branch is at `0.50.2.dev15`.**
+**PyPI: [`bitsandbytes-cpu-fork`](https://pypi.org/project/bitsandbytes-cpu-fork/) · release
+`0.50.2.dev17` (2027-01-01).**
 
 > Release artifacts are built from a `v0.50.2.devNN-cpu` tag; this default branch may lag behind the
-> newest release tag. `0.50.2.dev15` adds verified Android/Termux support (see the changelog).
+> newest release tag. `0.50.2.dev17` adds memory-lean q3 training autograd + native kernels, 4-bit
+> optimizer expansion, opt-in 4-bit M=1 GEMV v4/v5, the AdEMAMix AVX2 fix, and Wan/TurboWan CPU
+> video measurements (see the changelog).
 
 ## Highlights
 
@@ -220,6 +222,8 @@ bash arm64_selftest.sh
 | `0.50.2.dev13` | 4-bit optimizer symbol restored in the Windows build + export-symbol gate that fails the build when it is missing; iGPU/OpenCL arena clamp, SD1.5 VAE/UNet envelopes, segmented hybrid execution (0.82×) |
 | `0.50.2.dev14` | **`bitsandbytes.q3bit` promoted to stable**: frozen API, formal regression suite, 10.94% of fp32 storage, native-vs-torch parity ≤ 4e-7, bit-identical LoRA grads; 2-bit stays experimental |
 | `0.50.2.dev15` | **Android/Termux is a supported target, verified on real hardware** (Kirin 810 / clang 21.1.8): `build_termux.sh` → 1.2 MB `.so`, 24 CPU symbols, torch-free self-test **9/9** including both fused 3-bit GEMM paths; documents the libomp/PyTorch `Error #15` split-process rule. CPU-side cross-machine "NVLink" is deliberately held back |
+| `0.50.2.dev16` | iGPU resident-step re-measure (2.47× single layer), q3/q2 trainable LSQ path, 4-bit optimizer families (Lion/SGD/RMSprop/Adagrad/AdEMAMix/Muon4bit), OOBE (frozen-layer detection + EFST auto top-k), DirectML path removed |
+| `0.50.2.dev17` | **q3 training memory-lean autograd** (`_Q3TrainLinearFn` / `_Q3BaseLinearFn`), native `dequantize_3bit` + fused `gemm_3bit`, signed scale-gradient fix; 4-bit optimizer `optim_bits=4` unified classes, blocksize 64–1024, bf16/fp16 params, foreach, unsigned second-moment map; 2-bit σ-Lloyd–Max + SD1.5 mixed precision; opt-in CPU 4-bit M=1 GEMV v4/v5; **4-bit AdEMAMix AVX2 alpha/slow-EMA fix**; Wan2.1/TurboWan CPU video (LoRA, 480p 5 s) |
 
 ## Known limitations
 
